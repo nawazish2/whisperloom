@@ -212,11 +212,12 @@ struct HomeDashboardView: View {
                     Spacer()
 
                     if coordinator.phase.isRecordingOrBusy {
-                        BarkSpectrumCanvas(
+                        CALayerWaveformView(
                             bands: coordinator.spectrumBands,
-                            accent: WhisperloomTheme.accent,
+                            barCount: 20,
                             barWidth: 2.2,
-                            spacing: 2.0
+                            barSpacing: 2.0,
+                            color: NSColor(WhisperloomTheme.accent)
                         )
                         .frame(width: 96, height: 16)
                     } else if !coordinator.sandboxText.isEmpty {

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import WhisperloomCore
 
@@ -23,6 +24,7 @@ struct HardwareHUDContainerView: View {
 // MARK: - 1. MacBook Hardware Notch Fusion Surface
 
 private struct NotchFusionHUDView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let coordinator: WhisperloomSessionCoordinator
     let notchWidth: CGFloat
     let notchHeight: CGFloat
@@ -31,7 +33,7 @@ private struct NotchFusionHUDView: View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 HStack(spacing: 6) {
-                    statusDot
+                    statusGlyph
                     Text(leftWingLabel)
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.86))
@@ -43,11 +45,12 @@ private struct NotchFusionHUDView: View {
 
                 HStack(spacing: 6) {
                     if case .listening(_, let isCommand) = coordinator.phase {
-                        BarkSpectrumCanvas(
+                        CALayerWaveformView(
                             bands: Array(coordinator.spectrumBands.suffix(10)),
-                            accent: isCommand ? .orange : .white,
+                            barCount: 10,
                             barWidth: 2.0,
-                            spacing: 1.8
+                            barSpacing: 1.8,
+                            color: isCommand ? .systemOrange : .white
                         )
                         .frame(width: 42, height: 14)
                     }
@@ -58,11 +61,12 @@ private struct NotchFusionHUDView: View {
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.55))
+                                .foregroundStyle(.white.opacity(0.6))
                                 .frame(width: 16, height: 16)
-                                .background(.white.opacity(0.10), in: .circle)
+                                .background(.white.opacity(0.12), in: .circle)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Cancel dictation")
                     }
                 }
                 .frame(width: 72, alignment: .trailing)
@@ -71,6 +75,14 @@ private struct NotchFusionHUDView: View {
             .frame(height: notchHeight)
 
             HStack(spacing: 10) {
+                if case .transcribing = coordinator.phase {
+                    LiquidGlassShimmerBar()
+                        .frame(width: 64, height: 4)
+                } else if case .polishing = coordinator.phase {
+                    LiquidGlassShimmerBar()
+                        .frame(width: 64, height: 4)
+                }
+
                 Text(headlineText)
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(.white.opacity(0.94))
@@ -79,7 +91,17 @@ private struct NotchFusionHUDView: View {
 
                 Spacer(minLength: 6)
 
-                if let trailing = trailingBadge {
+                if case .permissionRevoked(_, let anchor) = coordinator.phase {
+                    Button("Fix") {
+                        coordinator.permissions.openSystemPane(anchor)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(.white, in: .capsule)
+                } else if let trailing = trailingBadge {
                     Text(trailing)
                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.52))
@@ -94,38 +116,36 @@ private struct NotchFusionHUDView: View {
                 .fill(Color.black)
                 .overlay {
                     NotchWingShape(shoulderRadius: 11, bottomRadius: 20)
-                        .stroke(
-                            LinearGradient(
-                                colors: [.clear, .white.opacity(0.12)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 0.6
-                        )
+                        .stroke(.white.opacity(0.12), lineWidth: 0.6)
                 }
-                .shadow(color: .black.opacity(0.42), radius: 14, y: 6)
+                .shadow(color: .black.opacity(0.40), radius: 12, y: 5)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .animation(WhisperloomTheme.springFast, value: coordinator.phase)
+        .animation(reduceMotion ? .easeOut(duration: 0.1) : WhisperloomTheme.springFast, value: coordinator.phase)
     }
 
     @ViewBuilder
-    private var statusDot: some View {
+    private var statusGlyph: some View {
         switch coordinator.phase {
         case .listening(_, let isCommand):
             Circle()
-                .fill(isCommand ? Color.orange : Color(red: 1.0, green: 0.27, blue: 0.23))
+                .fill(isCommand ? Color.orange : Color.red)
                 .frame(width: 7, height: 7)
         case .warmingEngine, .transcribing, .polishing:
-            ProgressView()
-                .controlSize(.mini)
-                .tint(.white)
+            Circle()
+                .fill(Color.white.opacity(0.75))
+                .frame(width: 6, height: 6)
+        case .tooQuiet:
+            Image(systemName: "mic.slash")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.orange)
         case .committed:
             Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 11))
+                .font(.system(size: 11.5))
                 .foregroundStyle(.green)
-        case .error:
-            Image(systemName: "exclamationmark.circle.fill")
+                .symbolEffect(.bounce, value: coordinator.phase)
+        case .permissionRevoked, .error:
+            Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 11))
                 .foregroundStyle(.orange)
         case .idle:
@@ -136,16 +156,17 @@ private struct NotchFusionHUDView: View {
     private var leftWingLabel: String {
         switch coordinator.phase {
         case .listening(_, let isCommand):
-            if isCommand { return "CMD" }
-            return formatElapsed(coordinator.recordingElapsedSeconds)
+            return isCommand ? "CMD" : formatElapsed(coordinator.recordingElapsedSeconds)
         case .warmingEngine:
-            return "..."
-        case .transcribing, .polishing:
             return "ANE"
-        case .committed(_, let wpm):
-            return wpm > 0 ? "\(wpm)" : "OK"
-        case .error:
-            return "ERR"
+        case .transcribing, .polishing:
+            return "SYNC"
+        case .tooQuiet:
+            return "QUIET"
+        case .committed(_, let wpm, _):
+            return wpm > 0 ? "\(wpm)" : "DONE"
+        case .permissionRevoked, .error:
+            return "FIX"
         case .idle:
             return ""
         }
@@ -163,9 +184,13 @@ private struct NotchFusionHUDView: View {
         case .transcribing:
             return "Transcribing..."
         case .polishing:
-            return "Polishing..."
-        case .committed(_, let wpm):
+            return "Refining..."
+        case .tooQuiet:
+            return "Didn't catch that — try speaking closer"
+        case .committed(_, let wpm, _):
             return wpm > 0 ? "Inserted · \(wpm) WPM" : "Inserted"
+        case .permissionRevoked(let msg, _):
+            return msg
         case .error(let msg):
             return msg
         case .idle:
@@ -196,85 +221,160 @@ private struct NotchWingShape: Shape {
         var p = Path()
         let sr = shoulderRadius
         let br = bottomRadius
-
         p.move(to: CGPoint(x: rect.minX, y: rect.minY))
-        p.addQuadCurve(
-            to: CGPoint(x: rect.minX + sr, y: rect.minY + sr),
-            control: CGPoint(x: rect.minX + sr, y: rect.minY)
-        )
+        p.addQuadCurve(to: CGPoint(x: rect.minX + sr, y: rect.minY + sr), control: CGPoint(x: rect.minX + sr, y: rect.minY))
         p.addLine(to: CGPoint(x: rect.minX + sr, y: rect.maxY - br))
-        p.addQuadCurve(
-            to: CGPoint(x: rect.minX + sr + br, y: rect.maxY),
-            control: CGPoint(x: rect.minX + sr, y: rect.maxY)
-        )
+        p.addQuadCurve(to: CGPoint(x: rect.minX + sr + br, y: rect.maxY), control: CGPoint(x: rect.minX + sr, y: rect.maxY))
         p.addLine(to: CGPoint(x: rect.maxX - sr - br, y: rect.maxY))
-        p.addQuadCurve(
-            to: CGPoint(x: rect.maxX - sr, y: rect.maxY - br),
-            control: CGPoint(x: rect.maxX - sr, y: rect.maxY)
-        )
+        p.addQuadCurve(to: CGPoint(x: rect.maxX - sr, y: rect.maxY - br), control: CGPoint(x: rect.maxX - sr, y: rect.maxY))
         p.addLine(to: CGPoint(x: rect.maxX - sr, y: rect.minY + sr))
-        p.addQuadCurve(
-            to: CGPoint(x: rect.maxX, y: rect.minY),
-            control: CGPoint(x: rect.maxX - sr, y: rect.minY)
-        )
+        p.addQuadCurve(to: CGPoint(x: rect.maxX, y: rect.minY), control: CGPoint(x: rect.maxX - sr, y: rect.minY))
         p.closeSubpath()
         return p
     }
 }
 
-// MARK: - 2. True macOS 26 Liquid Glass Capsule HUD (Caret & Floating Dock)
+// MARK: - 2. Native macOS 26 Liquid Glass Capsule HUD (All 6 States + Accessibility Fallbacks)
 
 private struct LiquidGlassCapsuleHUDView: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
     let coordinator: WhisperloomSessionCoordinator
 
     var body: some View {
-        HStack(spacing: 11) {
+        GlassEffectContainer(spacing: 8) {
+            pillContent
+                .padding(.horizontal, 16)
+                .frame(width: 392, height: 48)
+                .modifier(LiquidGlassSurfaceModifier(
+                    reduceTransparency: reduceTransparency,
+                    increasedContrast: contrast == .increased
+                ))
+                .shadow(color: .black.opacity(scheme == .dark ? 0.24 : 0.10), radius: 12, y: 5)
+                .padding(8)
+        }
+        .animation(reduceMotion ? .easeOut(duration: 0.1) : WhisperloomTheme.springFast, value: coordinator.phase)
+    }
+
+    private var pillContent: some View {
+        HStack(spacing: 12) {
             leadingStatus
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(primaryTitle)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.head)
+            VStack(alignment: .leading, spacing: 2) {
+                if case .committed(let preview, let wpm, let lowConf) = coordinator.phase, !lowConf.isEmpty {
+                    HStack(spacing: 6) {
+                        Text(wpm > 0 ? "\(wpm) WPM" : "Inserted")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.primary)
 
-                if let sub = subtitleText {
-                    Text(sub)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                        Text("· Tap to save:")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+
+                        ForEach(lowConf.prefix(2)) { item in
+                            Button {
+                                coordinator.addDictionaryTerm(heard: item.word, intended: item.word, category: .learned)
+                            } label: {
+                                Text(item.word)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .underline(true, color: .accentColor)
+                                    .foregroundStyle(.primary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Add \"\(item.word)\" to dictionary")
+                        }
+                    }
+                    .lineLimit(1)
+                    .accessibilityLabel("Inserted \(preview)")
+                } else {
+                    Text(primaryTitle)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
+                        .truncationMode(.head)
+
+                    if let sub = subtitleText {
+                        Text(sub)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if case .listening(_, let isCommand) = coordinator.phase {
-                BarkSpectrumCanvas(
+            trailingAccessory
+        }
+    }
+
+    @ViewBuilder
+    private var leadingStatus: some View {
+        switch coordinator.phase {
+        case .listening(_, let isCommand):
+            Circle()
+                .fill(isCommand ? Color.orange : Color.red)
+                .frame(width: 8, height: 8)
+                .frame(width: 18, height: 18)
+                .accessibilityLabel(isCommand ? "Command mode listening" : "Listening")
+        case .warmingEngine, .transcribing, .polishing:
+            Image(systemName: "waveform")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.tint)
+                .frame(width: 18, height: 18)
+        case .tooQuiet:
+            Image(systemName: "mic.slash")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.orange)
+                .frame(width: 18, height: 18)
+        case .committed:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 16))
+                .foregroundStyle(.green)
+                .symbolEffect(.bounce, value: coordinator.phase)
+                .frame(width: 18, height: 18)
+        case .permissionRevoked, .error:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 14))
+                .foregroundStyle(.orange)
+                .frame(width: 18, height: 18)
+        case .idle:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private var trailingAccessory: some View {
+        switch coordinator.phase {
+        case .listening(let locked, let isCommand):
+            HStack(spacing: 8) {
+                CALayerWaveformView(
                     bands: coordinator.spectrumBands,
-                    accent: isCommand ? .orange : (scheme == .dark ? .white : .black),
+                    barCount: 20,
                     barWidth: 2.0,
-                    spacing: 1.7
+                    barSpacing: 1.7,
+                    color: isCommand ? .systemOrange : (scheme == .dark ? .white : .labelColor)
                 )
-                .frame(width: 82, height: 18)
+                .frame(width: 74, height: 18)
 
                 Text(formatElapsed(coordinator.recordingElapsedSeconds))
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(.secondary)
-            }
 
-            if case .listening(let locked, _) = coordinator.phase, locked {
-                Button {
-                    coordinator.toggleDictationFromUI()
-                } label: {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 17))
-                        .foregroundStyle(.tint)
+                if locked {
+                    Button {
+                        coordinator.toggleDictationFromUI()
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 17))
+                            .foregroundStyle(.tint)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Finish dictation")
                 }
-                .buttonStyle(.plain)
-                .help("Finish")
-            }
 
-            if coordinator.phase.isRecordingOrBusy {
                 Button {
                     coordinator.cancelActiveDictation()
                 } label: {
@@ -282,49 +382,24 @@ private struct LiquidGlassCapsuleHUDView: View {
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .frame(width: 18, height: 18)
-                        .background(WhisperloomTheme.recessed(scheme), in: .circle)
+                        .background(Color.primary.opacity(0.08), in: .circle)
                 }
                 .buttonStyle(.plain)
-                .help("Cancel (Esc)")
+                .accessibilityLabel("Cancel dictation")
             }
-        }
-        .padding(.horizontal, 14)
-        .frame(width: 376, height: 46)
-        .glassEffect(.regular, in: .capsule)
-        .shadow(color: .black.opacity(scheme == .dark ? 0.28 : 0.12), radius: 14, y: 6)
-        .padding(8)
-        .animation(WhisperloomTheme.springFast, value: coordinator.phase)
-    }
 
-    @ViewBuilder
-    private var leadingStatus: some View {
-        switch coordinator.phase {
-        case .listening(_, let isCommand):
-            ZStack {
-                Circle()
-                    .fill((isCommand ? Color.orange : Color.red).opacity(0.22))
-                    .frame(width: 18, height: 18)
-                    .scaleEffect(1.0 + CGFloat(coordinator.rmsEnergy) * 0.45)
-                Circle()
-                    .fill(isCommand ? Color.orange : Color(red: 1.0, green: 0.27, blue: 0.23))
-                    .frame(width: 7.5, height: 7.5)
-            }
-            .frame(width: 18, height: 18)
         case .warmingEngine, .transcribing, .polishing:
-            ProgressView()
-                .controlSize(.small)
-                .frame(width: 18, height: 18)
-        case .committed:
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 16))
-                .foregroundStyle(.green)
-                .frame(width: 18, height: 18)
-        case .error:
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 14))
-                .foregroundStyle(.orange)
-                .frame(width: 18, height: 18)
-        case .idle:
+            LiquidGlassShimmerBar()
+                .frame(width: 72, height: 5)
+
+        case .permissionRevoked(_, let anchor):
+            Button("Fix") {
+                coordinator.permissions.openSystemPane(anchor)
+            }
+            .controlSize(.small)
+            .buttonStyle(.borderedProminent)
+
+        default:
             EmptyView()
         }
     }
@@ -341,9 +416,13 @@ private struct LiquidGlassCapsuleHUDView: View {
         case .transcribing:
             return "Transcribing..."
         case .polishing:
-            return "Polishing..."
-        case .committed(_, let wpm):
-            return wpm > 0 ? "\(wpm) WPM · Pasted" : "Pasted"
+            return "Refining..."
+        case .tooQuiet:
+            return "Didn't catch that — speak a bit closer"
+        case .committed(_, let wpm, _):
+            return wpm > 0 ? "\(wpm) WPM · Inserted" : "Inserted"
+        case .permissionRevoked(let msg, _):
+            return msg
         case .error(let msg):
             return msg
         case .idle:
@@ -364,5 +443,30 @@ private struct LiquidGlassCapsuleHUDView: View {
     private func formatElapsed(_ sec: TimeInterval) -> String {
         let s = max(0, Int(sec))
         return String(format: "%d:%02d", s / 60, s % 60)
+    }
+}
+
+private struct LiquidGlassSurfaceModifier: ViewModifier {
+    let reduceTransparency: Bool
+    let increasedContrast: Bool
+
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content
+                .background(Color(nsColor: .windowBackgroundColor), in: .capsule)
+                .overlay {
+                    Capsule(style: .continuous)
+                        .strokeBorder(Color.primary.opacity(increasedContrast ? 0.45 : 0.18), lineWidth: increasedContrast ? 1.2 : 0.75)
+                }
+        } else {
+            content
+                .glassEffect(.regular, in: .capsule)
+                .overlay {
+                    if increasedContrast {
+                        Capsule(style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.40), lineWidth: 1.0)
+                    }
+                }
+        }
     }
 }

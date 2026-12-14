@@ -493,12 +493,14 @@ public enum SessionPhase: Equatable, Sendable {
     case listening(locked: Bool, isCommandMode: Bool)
     case transcribing
     case polishing
-    case committed(preview: String, wpm: Int)
+    case tooQuiet
+    case committed(preview: String, wpm: Int, lowConfidenceWords: [TranscriberConfidenceWord])
+    case permissionRevoked(message: String, settingsAnchor: String)
     case error(String)
 
     public var isRecordingOrBusy: Bool {
         switch self {
-        case .idle, .committed, .error: false
+        case .idle, .tooQuiet, .committed, .permissionRevoked, .error: false
         case .warmingEngine, .listening, .transcribing, .polishing: true
         }
     }

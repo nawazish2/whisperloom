@@ -5,6 +5,7 @@ struct WorkspaceRootView: View {
     @Environment(\.colorScheme) private var scheme
     let coordinator: WhisperloomSessionCoordinator
     @Binding var selectedSection: WorkspaceSection
+    @State private var showOnboarding = false
 
     private let mainNav: [WorkspaceSection] = [.home, .history, .vocabulary, .styles, .meetings, .files]
 
@@ -34,8 +35,14 @@ struct WorkspaceRootView: View {
         }
         .frame(minWidth: 820, minHeight: 560)
         .ignoresSafeArea(.all, edges: .top)
+        .sheet(isPresented: $showOnboarding) {
+            OnboardingSheetView(coordinator: coordinator)
+        }
         .onAppear {
             coordinator.syncShortcutAndPermissions()
+            if !coordinator.store.preferences.hasCompletedOnboarding && !coordinator.permissions.coreDictationReady {
+                showOnboarding = true
+            }
         }
     }
 
@@ -134,7 +141,7 @@ struct WorkspaceRootView: View {
         case .files:
             MediaStudioWorkspaceView(coordinator: coordinator)
         case .settings:
-            SettingsWorkspaceView(coordinator: coordinator)
+            SettingsWorkspaceView(coordinator: coordinator, onOpenOnboarding: { showOnboarding = true })
         }
     }
 

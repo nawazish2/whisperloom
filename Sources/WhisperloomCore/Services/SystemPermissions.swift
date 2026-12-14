@@ -9,10 +9,15 @@ import Observation
 public final class SystemPermissions {
     public private(set) var microphoneGranted: Bool = false
     public private(set) var accessibilityGranted: Bool = false
+    public private(set) var inputMonitoringGranted: Bool = false
     public private(set) var screenAudioGranted: Bool = false
 
     public var coreDictationReady: Bool {
         microphoneGranted && accessibilityGranted
+    }
+
+    public var allDictationPermissionsGranted: Bool {
+        microphoneGranted && accessibilityGranted && inputMonitoringGranted
     }
 
     public init() {
@@ -22,6 +27,7 @@ public final class SystemPermissions {
     public func refresh() {
         microphoneGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         accessibilityGranted = AXIsProcessTrusted()
+        inputMonitoringGranted = CGPreflightListenEventAccess()
         screenAudioGranted = CGPreflightScreenCaptureAccess()
     }
 
@@ -49,6 +55,13 @@ public final class SystemPermissions {
         accessibilityGranted = AXIsProcessTrustedWithOptions(opts)
         if !accessibilityGranted {
             openSystemPane("Privacy_Accessibility")
+        }
+    }
+
+    public func requestInputMonitoring() {
+        inputMonitoringGranted = CGRequestListenEventAccess()
+        if !inputMonitoringGranted {
+            openSystemPane("Privacy_ListenEvent")
         }
     }
 

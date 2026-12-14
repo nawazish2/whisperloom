@@ -1,4 +1,6 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import WhisperloomCore
 
 struct VocabularyWorkspaceView: View {
@@ -18,13 +20,83 @@ struct VocabularyWorkspaceView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Vocabulary")
-                        .font(WhisperloomTheme.displayTitle(28))
-                        .foregroundStyle(WhisperloomTheme.primaryInk(scheme))
-                    Text("Names, technical terms, and spoken shortcuts boosted directly inside Parakeet's Neural Engine decoder.")
-                        .font(.system(size: 12.5))
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Vocabulary")
+                            .font(WhisperloomTheme.displayTitle(28))
+                            .foregroundStyle(WhisperloomTheme.primaryInk(scheme))
+                        Text("SQLite-backed lexicon ranked by recency and app context. Boosts Parakeet decoder logits and phonetic matching.")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(WhisperloomTheme.secondaryInk(scheme))
+                    }
+
+                    Spacer()
+
+                    HStack(spacing: 8) {
+                        Button("Import Contacts") {
+                            coordinator.importContactsIntoVocabulary()
+                        }
+                        .controlSize(.small)
+
+                        Button("Export JSON") {
+                            exportDictionaryJSON()
+                        }
+                        .controlSize(.small)
+
+                        Button("Import JSON") {
+                            importDictionaryJSON()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                if let status = coordinator.contactsImportStatus {
+                    Text(status)
+                        .font(.system(size: 12))
                         .foregroundStyle(WhisperloomTheme.secondaryInk(scheme))
+                }
+
+                // Learning health metric + pending implicit AX suggestions
+                if !coordinator.pendingSuggestions.isEmpty || coordinator.learningAnalytics.totalWordsDictated > 0 {
+                    WhisperloomSurface(padding: 14, cornerRadius: 14) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("Personalization")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                Spacer()
+                                Text(String(
+                                    format: "%.1f corrections / 100 words · %d learned",
+                                    coordinator.learningAnalytics.correctionsPer100Words,
+                                    coordinator.learningAnalytics.promotedTermCount
+                                ))
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(WhisperloomTheme.secondaryInk(scheme))
+                            }
+
+                            if !coordinator.pendingSuggestions.isEmpty {
+                                ForEach(coordinator.pendingSuggestions.prefix(4)) { suggestion in
+                                    HStack(spacing: 10) {
+                                        Text("Suggested:")
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(WhisperloomTheme.tertiaryInk(scheme))
+                                        Text("\"\(suggestion.heard)\" → \"\(suggestion.intended)\"")
+                                            .font(.system(size: 12.5, weight: .medium))
+                                        Spacer()
+                                        Button("Approve") {
+                                            coordinator.approveSuggestion(suggestion)
+                                        }
+                                        .controlSize(.mini)
+                                        .buttonStyle(.borderedProminent)
+
+                                        Button("Dismiss") {
+                                            coordinator.dismissSuggestion(suggestion)
+                                        }
+                                        .controlSize(.mini)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Inline Pill Creator
@@ -152,11 +224,32 @@ struct VocabularyWorkspaceView: View {
         let s = newSpoken.trimmingCharacters(in: .whitespacesAndNewlines)
         let r = newReplacement.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty, !r.isEmpty else { return }
-        coordinator.store.vocabulary.insert(
-            VocabularyEntry(spoken: s, replacement: r, category: newCategory),
-            at: 0
-        )
+        coordinator.addDictionaryTerm(heard: s, intended: r, category: newCategory)
         newSpoken = ""
         newReplacement = ""
+    }
+
+    private func exportDictionaryJSON() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "whisperloom-vocabulary.json"
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(coordinator.store.vocabulary) {
+            try? data.write(to: url, options: [.atomic])
+        }
+    }
+
+    private func importDictionaryJSON() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url,
+              let data = try? Data(contentsOf: url),
+              let imported = try? JSONDecoder().decode([VocabularyEntry].self, from: data) else { return }
+        for item in imported {
+            coordinator.addDictionaryTerm(heard: item.spoken, intended: item.replacement, category: item.category)
+        }
     }
 }

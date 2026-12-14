@@ -4,7 +4,9 @@ import WhisperloomCore
 struct SettingsWorkspaceView: View {
     @Environment(\.colorScheme) private var scheme
     let coordinator: WhisperloomSessionCoordinator
+    var onOpenOnboarding: (() -> Void)? = nil
     @State private var launchAtLogin = LaunchAtLoginManager.isEnabled
+    @State private var newBlockedBundle = ""
 
     var body: some View {
         @Bindable var store = coordinator.store
@@ -138,6 +140,10 @@ struct SettingsWorkspaceView: View {
 
                         rowDivider
 
+                        toggleRow("Learn from post-paste edits locally (opt-in)", isOn: $store.preferences.enableImplicitAXLearning)
+
+                        rowDivider
+
                         settingRow("Memory policy") {
                             Picker("", selection: $store.preferences.memoryPolicy) {
                                 ForEach(MemoryPolicy.allCases) { policy in
@@ -164,6 +170,74 @@ struct SettingsWorkspaceView: View {
                                 }
                             }
                         }
+                    }
+                }
+
+                // 4. Privacy, Permissions & App Blocklist
+                sectionGroup("Privacy & Permissions") {
+                    VStack(spacing: 0) {
+                        settingRow("Permissions & setup guide") {
+                            HStack(spacing: 8) {
+                                Text(coordinator.permissions.coreDictationReady ? "All core permissions active" : "Setup needed")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(coordinator.permissions.coreDictationReady ? WhisperloomTheme.emerald : WhisperloomTheme.accent)
+                                if let onOpenOnboarding {
+                                    Button("Open Setup") {
+                                        onOpenOnboarding()
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+
+                        rowDivider
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Learning blocklist (secure password fields are always ignored)")
+                                .font(.system(size: 12))
+                                .foregroundStyle(WhisperloomTheme.secondaryInk(scheme))
+
+                            HStack(spacing: 8) {
+                                TextField("Bundle ID (e.g. com.bank.app)", text: $newBlockedBundle)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 12.5))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(WhisperloomTheme.recessed(scheme), in: .rect(cornerRadius: 8))
+
+                                Button("Block") {
+                                    let trimmed = newBlockedBundle.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    guard !trimmed.isEmpty, !store.preferences.blockedBundleIDs.contains(trimmed) else { return }
+                                    store.preferences.blockedBundleIDs.append(trimmed)
+                                    newBlockedBundle = ""
+                                }
+                                .controlSize(.small)
+                            }
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(store.preferences.blockedBundleIDs, id: \.self) { id in
+                                        HStack(spacing: 5) {
+                                            Text(id)
+                                                .font(.system(size: 10.5, design: .monospaced))
+                                                .foregroundStyle(WhisperloomTheme.secondaryInk(scheme))
+                                            Button {
+                                                store.preferences.blockedBundleIDs.removeAll { $0 == id }
+                                            } label: {
+                                                Image(systemName: "xmark")
+                                                    .font(.system(size: 8.5, weight: .semibold))
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(WhisperloomTheme.recessed(scheme), in: .capsule)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
                     }
                 }
             }

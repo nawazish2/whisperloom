@@ -92,7 +92,13 @@ public struct TranscriptIntelligenceEngine: Sendable {
             Self.containsDisfluencyOrStructureTrigger(stage1)
 
         if needsNeuralRewrite {
-            if let candidate = await runGuardedRewrite(stage1: stage1, style: style, appName: context.appName),
+            let protectedVocab = vocabulary.prefix(24).map(\.replacement)
+            if let candidate = await runGuardedRewrite(
+                stage1: stage1,
+                style: style,
+                appName: context.appName,
+                protectedTerms: protectedVocab
+            ),
                Self.passesAntiHallucinationGuardrail(original: stage1, candidate: candidate) {
                 cleanBody = deterministicStage(
                     raw: candidate,
@@ -182,6 +188,9 @@ public struct TranscriptIntelligenceEngine: Sendable {
                 text = Self.regexReplace(in: text, pattern: "(?i)\\b\(escaped)\\b", template: template)
             }
 
+            // 5.5 Safe phonetic post-correction against vocabulary for close misrecognitions (skipping common English words)
+            text = Self.applyPhoneticPostCorrection(text: text, vocabulary: sortedVocab)
+
             // 6. Remove isolated pure filler interjections ("um", "uh", "erm") cleanly without breaking words
             text = Self.apply(Self.fillerRegex, to: text, template: " ")
 
@@ -266,13 +275,93 @@ public struct TranscriptIntelligenceEngine: Sendable {
         return ratio >= 0.55
     }
 
+    // MARK: - Voice Dictionary Command & Phonetic Post-Correction
+
+    /// Detects explicit voice commands like "Add Mongoose to my dictionary" (Spec Section 7).
+    public static func extractDictionaryAddCommand(_ rawText: String) -> String? {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pattern = "(?i)^add\\s+(.{2,40}?)\\s+to\\s+(?:my\\s+)?(?:dictionary|vocabulary)[.!?]?$"
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+              let range = Range(match.range(at: 1), in: trimmed) else {
+            return nil
+        }
+        let term = String(trimmed[range]).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        return term.isEmpty ? nil : term
+    }
+
+    /// Applies fast phonetic-bucketed Double Metaphone post-correction for single words against known vocabulary
+    /// (e.g. "mangoes" -> "Mongoose" if "Mongoose" is in dictionary), strictly ignoring common English words.
+    public static func applyPhoneticPostCorrection(text: String, vocabulary: [VocabularyEntry]) -> String {
+        let singleTargets = vocabulary
+            .map(\.replacement)
+            .filter { $0.count >= 4 && !$0.contains(" ") && !DoubleMetaphone.protectedCommonWords.contains($0.lowercased()) }
+        guard !singleTargets.isEmpty else { return text }
+
+        let words = text.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
+        guard !words.isEmpty else { return text }
+
+        // Build O(1) leading-phoneme bucket index ONCE per utterance
+        var exactSet = Set<String>()
+        var buckets: [Character: [(target: String, primary: String, alternate: String)]] = [:]
+        for target in singleTargets {
+            let lower = target.lowercased()
+            guard exactSet.insert(lower).inserted else { continue }
+            let code = DoubleMetaphone.encode(lower, maxLength: 6)
+            if let head = code.primary.first {
+                buckets[head, default: []].append((target, code.primary, code.alternate))
+            }
+        }
+
+        var output = words
+        for i in 0..<output.count {
+            let rawToken = output[i]
+            let stripped = rawToken.trimmingCharacters(in: .punctuationCharacters)
+            let lower = stripped.lowercased()
+            guard stripped.count >= 4,
+                  !stripped.contains("://"),
+                  !stripped.contains("."),
+                  !exactSet.contains(lower),
+                  !DoubleMetaphone.protectedCommonWords.contains(lower) else { continue }
+
+            let wordCode = DoubleMetaphone.encode(lower, maxLength: 6)
+            guard let head = wordCode.primary.first, let bucket = buckets[head] else { continue }
+
+            var bestReplacement: String?
+            var bestScore = 0.0
+            for cand in bucket {
+                guard abs(cand.target.count - stripped.count) <= 3 else { continue }
+                let phonSim = max(
+                    DoubleMetaphone.characterSimilarity(wordCode.primary, cand.primary),
+                    DoubleMetaphone.characterSimilarity(wordCode.primary, cand.alternate)
+                )
+                guard phonSim >= 0.80 else { continue }
+                let charSim = DoubleMetaphone.characterSimilarity(lower, cand.target)
+                let score = phonSim * 0.72 + charSim * 0.28
+                if score >= 0.84, score > bestScore {
+                    bestScore = score
+                    bestReplacement = cand.target
+                }
+            }
+
+            if let replacement = bestReplacement {
+                output[i] = rawToken.replacingOccurrences(of: stripped, with: replacement)
+            }
+        }
+        return output.joined(separator: " ")
+    }
+
     // MARK: - FoundationModels Execution
 
     private func runGuardedRewrite(
         stage1: String,
         style: WritingStyleProfile,
-        appName: String
+        appName: String,
+        protectedTerms: [String] = []
     ) async -> String? {
+        let vocabClause = protectedTerms.isEmpty
+            ? ""
+            : "5. Preserve these user vocabulary terms verbatim if they appear: \(protectedTerms.joined(separator: ", "))."
         let instructions = """
         You are a non-conversational voice dictation editor running inside \(appName).
         Style rule: \(style.instructions)
@@ -281,6 +370,7 @@ public struct TranscriptIntelligenceEngine: Sendable {
         2. Resolve mid-sentence self-corrections (e.g. "meet at 3, actually no make that 4" -> "Meet at 4.").
         3. Remove false starts and stutters while keeping the speaker's exact vocabulary and voice.
         \(style.formatSpokenLists ? "4. Format clearly spoken numbered or bulleted items as a clean list." : "")
+        \(vocabClause)
         """
         do {
             let session = LanguageModelSession(instructions: instructions)

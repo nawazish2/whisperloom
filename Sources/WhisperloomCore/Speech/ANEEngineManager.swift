@@ -22,10 +22,28 @@ public struct ANETranscriptionResult: Sendable {
     public let latencyMs: Int
     public let speechDurationSeconds: Double
     public let engineUsed: EngineKind
+    public let averageConfidence: Float
+    public let lowConfidenceWords: [TranscriberConfidenceWord]
 
     public var rtfx: Double {
         let sec = max(Double(latencyMs) / 1000.0, 0.001)
         return speechDurationSeconds / sec
+    }
+
+    public init(
+        rawText: String,
+        latencyMs: Int,
+        speechDurationSeconds: Double,
+        engineUsed: EngineKind,
+        averageConfidence: Float = 1.0,
+        lowConfidenceWords: [TranscriberConfidenceWord] = []
+    ) {
+        self.rawText = rawText
+        self.latencyMs = latencyMs
+        self.speechDurationSeconds = speechDurationSeconds
+        self.engineUsed = engineUsed
+        self.averageConfidence = averageConfidence
+        self.lowConfidenceWords = lowConfidenceWords
     }
 }
 
@@ -221,12 +239,42 @@ public actor ANEEngineManager {
 
         let elapsedMs = max(1, Int((ProcessInfo.processInfo.systemUptime - t0) * 1000))
         let speechSec = Double(speechSamples.count) / 16_000.0
+        let lowConfWords: [TranscriberConfidenceWord] = {
+            guard let timings = result.tokenTimings, !timings.isEmpty else { return [] }
+            var words: [TranscriberConfidenceWord] = []
+            var currentWord = ""
+            var minConf: Float = 1.0
+
+            func flush() {
+                let clean = currentWord.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+                if clean.count >= 3, minConf < 0.72 {
+                    words.append(TranscriberConfidenceWord(word: clean, confidence: minConf))
+                }
+                currentWord = ""
+                minConf = 1.0
+            }
+
+            for t in timings {
+                if t.token.hasPrefix(" ") || t.token.hasPrefix("▁") {
+                    flush()
+                    currentWord = t.token.replacingOccurrences(of: "▁", with: "")
+                    minConf = t.confidence
+                } else {
+                    currentWord += t.token
+                    minConf = min(minConf, t.confidence)
+                }
+            }
+            flush()
+            return Array(words.prefix(4))
+        }()
 
         return ANETranscriptionResult(
             rawText: result.text,
             latencyMs: elapsedMs,
             speechDurationSeconds: speechSec,
-            engineUsed: kind
+            engineUsed: kind,
+            averageConfidence: result.confidence,
+            lowConfidenceWords: lowConfWords
         )
     }
 

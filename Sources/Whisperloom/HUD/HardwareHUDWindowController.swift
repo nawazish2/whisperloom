@@ -17,6 +17,8 @@ final class HardwareHUDWindowController {
 
     init(coordinator: WhisperloomSessionCoordinator) {
         self.coordinator = coordinator
+        // Pre-create NSPanel at launch (Spec Section 8) so hotkey-to-pill reveal stays well under 100ms
+        _ = ensurePanel(size: NSSize(width: 416, height: 68))
     }
 
     func updateVisibility(_ visible: Bool, context: ActiveAppContext?) {

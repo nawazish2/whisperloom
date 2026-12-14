@@ -15,9 +15,11 @@ public struct PreferencesPayload: Codable, Sendable {
     public var preferDirectAXInsert: Bool = true
     public var enableWhisperAutoGain: Bool = true
     public var enableLiveProgressiveANE: Bool = true
+    public var enableImplicitAXLearning: Bool = true
     public var muteSystemAudioWhileDictating: Bool = false
     public var keepHistory: Bool = true
     public var localeIdentifier: String = "en_US"
+    public var blockedBundleIDs: [String] = Array(ImplicitLearningObserver.defaultBlockedBundleIDs).sorted()
     public var hasCompletedOnboarding: Bool = false
 
     public init() {}

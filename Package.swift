@@ -11,13 +11,15 @@ let package = Package(
         .executable(name: "Whisperloom", targets: ["Whisperloom"])
     ],
     dependencies: [
-        .package(url: "https://github.com/FluidInference/FluidAudio.git", from: "0.18.0")
+        .package(url: "https://github.com/FluidInference/FluidAudio.git", from: "0.18.0"),
+        .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.0.0")
     ],
     targets: [
         .target(
             name: "WhisperloomCore",
             dependencies: [
-                .product(name: "FluidAudio", package: "FluidAudio")
+                .product(name: "FluidAudio", package: "FluidAudio"),
+                .product(name: "GRDB", package: "GRDB.swift")
             ],
             path: "Sources/WhisperloomCore",
             swiftSettings: [
@@ -28,6 +30,10 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("AVFAudio"),
                 .linkedFramework("AVFoundation"),
+                .linkedFramework("Contacts"),
+                .linkedFramework("CoreAudio"),
+                .linkedFramework("QuartzCore"),
+                .linkedFramework("ServiceManagement"),
                 .linkedFramework("Speech"),
                 .linkedFramework("FoundationModels"),
                 .linkedFramework("ScreenCaptureKit"),

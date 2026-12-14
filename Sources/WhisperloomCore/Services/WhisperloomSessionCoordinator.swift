@@ -14,6 +14,7 @@ public final class WhisperloomSessionCoordinator {
     public let aneEngine: ANEEngineManager
     public let meetings: MeetingSessionController
     public let mediaStudio: MediaTranscriptionService
+    public let learningDB: SQLiteLearningStore?
 
     // Live UI & HUD state
     public private(set) var phase: SessionPhase = .idle
@@ -25,13 +26,16 @@ public final class WhisperloomSessionCoordinator {
     public private(set) var activeStyleName: String = "Notes & Verbatim"
     public private(set) var shortcutTapRunning: Bool = false
 
-    // Silicon telemetry & model installation state
+    // Silicon telemetry, learning metrics, & model installation state
     public private(set) var footprintMB: Double = 0
     public private(set) var isANEWeightsLoaded: Bool = false
     public private(set) var loadedANETitle: String?
     public private(set) var installProgress: ModelInstallProgress?
     public private(set) var installError: String?
     public private(set) var lastLearnedBanner: VocabularyEntry?
+    public private(set) var learningAnalytics = LearningAnalyticsSnapshot()
+    public private(set) var pendingSuggestions: [LearnedVocabularyRow] = []
+    public private(set) var contactsImportStatus: String?
 
     // Interactive Sandbox inside Whisperloom Home / Onboarding
     public var isSandboxFocused: Bool = false
@@ -45,6 +49,7 @@ public final class WhisperloomSessionCoordinator {
     private let pasteEngine = AtomicPasteEngine()
     private let intelligence = TranscriptIntelligenceEngine()
     private let audioDucker = SystemAudioDucker()
+    private let implicitLearner = ImplicitLearningObserver()
 
     private var systemSpeechRunner: AppleSystemSpeechRunner?
     private var progressiveReuseContext: BatchWindowReuseContext?
@@ -65,7 +70,12 @@ public final class WhisperloomSessionCoordinator {
         self.aneEngine = ane
         self.meetings = MeetingSessionController(aneEngine: ane)
         self.mediaStudio = MediaTranscriptionService(aneEngine: ane)
+        self.learningDB = try? SQLiteLearningStore()
         self.footprintMB = WorkspaceStore.currentFootprintMB()
+
+        seedSQLiteIfEmpty()
+        learningDB?.pruneStaleCandidates()
+        refreshLearningMetrics()
 
         // Auto-select Parakeet TDT v3 if already installed on disk
         if ane.isModelInstalled(.parakeetV3ANE), store.preferences.selectedEngine == .appleDictationANE, !store.preferences.hasCompletedOnboarding {
@@ -158,7 +168,7 @@ public final class WhisperloomSessionCoordinator {
 
     public func toggleDictationFromUI() {
         switch phase {
-        case .idle, .committed, .error:
+        case .idle, .tooQuiet, .committed, .permissionRevoked, .error:
             Task { await beginDictation(locked: true) }
         case .listening:
             Task { await commitDictation() }
@@ -228,12 +238,105 @@ public final class WhisperloomSessionCoordinator {
 
     public func submitHistoryEdit(record: HistoryRecord, editedText: String) {
         if let learned = store.applyUserCorrection(recordID: record.id, correctedText: editedText) {
-            lastLearnedBanner = learned
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(5))
-                if self?.lastLearnedBanner?.id == learned.id {
-                    self?.lastLearnedBanner = nil
+            learningDB?.recordObservation(
+                heard: learned.spoken,
+                intended: learned.replacement,
+                category: .learned,
+                appBundleID: record.appBundleID,
+                explicit: true,
+                strongProperNounMatch: true
+            )
+            learningDB?.logDictationMetrics(wordsDictated: 0, correctionsCount: 1, bundleID: record.appBundleID)
+            refreshLearningMetrics()
+            showLearnedBanner(learned)
+        }
+    }
+
+    public func addDictionaryTerm(heard: String, intended: String, category: VocabularyCategory = .learned, appBundleID: String = "") {
+        let cleanHeard = heard.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanIntended = intended.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHeard.isEmpty, !cleanIntended.isEmpty else { return }
+
+        if let idx = store.vocabulary.firstIndex(where: { $0.spoken.caseInsensitiveCompare(cleanHeard) == .orderedSame }) {
+            store.vocabulary[idx].replacement = cleanIntended
+            store.vocabulary[idx].useCount += 1
+        } else {
+            store.vocabulary.insert(
+                VocabularyEntry(spoken: cleanHeard, replacement: cleanIntended, category: category, useCount: 1),
+                at: 0
+            )
+        }
+
+        learningDB?.recordObservation(
+            heard: cleanHeard,
+            intended: cleanIntended,
+            category: category,
+            appBundleID: appBundleID,
+            explicit: true,
+            strongProperNounMatch: true
+        )
+        refreshLearningMetrics()
+        showLearnedBanner(VocabularyEntry(spoken: cleanHeard, replacement: cleanIntended, category: category))
+    }
+
+    public func approveSuggestion(_ row: LearnedVocabularyRow) {
+        learningDB?.promote(id: row.id)
+        addDictionaryTerm(heard: row.heard, intended: row.intended, category: .learned)
+        refreshLearningMetrics()
+    }
+
+    public func dismissSuggestion(_ row: LearnedVocabularyRow) {
+        learningDB?.delete(id: row.id)
+        refreshLearningMetrics()
+    }
+
+    public func importContactsIntoVocabulary() {
+        contactsImportStatus = "Reading Contacts locally..."
+        Task {
+            let result = await ContactsVocabularySeeder.importContactNames()
+            if result.authorizationDenied {
+                contactsImportStatus = "Contacts access denied. Enable in System Settings → Privacy → Contacts."
+                return
+            }
+            var added = 0
+            for name in result.importedNames {
+                if !store.vocabulary.contains(where: { $0.replacement.caseInsensitiveCompare(name) == .orderedSame }) {
+                    store.vocabulary.append(VocabularyEntry(spoken: name.lowercased(), replacement: name, category: .name))
+                    learningDB?.recordObservation(heard: name.lowercased(), intended: name, category: .name, explicit: true)
+                    added += 1
                 }
+            }
+            refreshLearningMetrics()
+            contactsImportStatus = added > 0
+                ? "Imported \(added) names from Contacts locally."
+                : "Contacts already synced (\(result.importedNames.count) names checked)."
+        }
+    }
+
+    public func refreshLearningMetrics() {
+        guard let db = learningDB else { return }
+        learningAnalytics = db.fetchAnalytics(lastDays: 30)
+        pendingSuggestions = db.fetchPendingSuggestions()
+    }
+
+    private func seedSQLiteIfEmpty() {
+        guard let db = learningDB, db.fetchAllTerms().isEmpty else { return }
+        for entry in store.vocabulary {
+            db.recordObservation(
+                heard: entry.spoken,
+                intended: entry.replacement,
+                category: entry.category,
+                explicit: true
+            )
+        }
+    }
+
+    private func showLearnedBanner(_ entry: VocabularyEntry) {
+        lastLearnedBanner = entry
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(4.5))
+            if self?.lastLearnedBanner?.id == entry.id {
+                self?.lastLearnedBanner = nil
             }
         }
     }
@@ -276,10 +379,14 @@ public final class WhisperloomSessionCoordinator {
         if !permissions.microphoneGranted {
             let granted = await permissions.requestMicrophone()
             guard granted else {
-                presentTransientError("Grant Microphone access to start dictating.")
+                presentPermissionRevoked(
+                    message: "Microphone access is turned off",
+                    anchor: "Privacy_Microphone"
+                )
                 return
             }
         }
+        implicitLearner.stopWatching()
 
         // 1. Harvest frontmost app, selected text, caret coordinates, preceding char, & code symbols (< 3ms)
         let context = AXContextHarvester.capture()
@@ -435,9 +542,11 @@ public final class WhisperloomSessionCoordinator {
             let rawText: String
             let asrMs: Int
             let rtfx: Double
+            let lowConfidenceWords: [TranscriberConfidenceWord]
 
             if chosenEngine.requiresDownload {
-                var hotwords = store.vocabulary.map(\.replacement)
+                let rankedFromDB = learningDB?.topBiasingTerms(forApp: context.bundleID, limit: 32).map(\.intended) ?? []
+                var hotwords = rankedFromDB.isEmpty ? Array(store.vocabulary.prefix(32).map(\.replacement)) : rankedFromDB
                 hotwords.append(contentsOf: context.harvestedIdentifiers)
 
                 let res = try await aneEngine.transcribeParakeet(
@@ -451,16 +560,29 @@ public final class WhisperloomSessionCoordinator {
                 rawText = res.rawText
                 asrMs = res.latencyMs
                 rtfx = res.rtfx
+                lowConfidenceWords = res.lowConfidenceWords
             } else if let runner = systemSpeechRunner {
                 let t0 = ProcessInfo.processInfo.systemUptime
                 systemSpeechRunner = nil
                 rawText = try await runner.finish()
                 asrMs = max(1, Int((ProcessInfo.processInfo.systemUptime - t0) * 1000))
                 rtfx = durationSec / max(Double(asrMs) / 1000.0, 0.001)
+                lowConfidenceWords = []
             } else {
                 rawText = ""
                 asrMs = 0
                 rtfx = 0
+                lowConfidenceWords = []
+            }
+
+            if let dictTerm = TranscriptIntelligenceEngine.extractDictionaryAddCommand(rawText) {
+                addDictionaryTerm(heard: dictTerm.lowercased(), intended: dictTerm, category: .learned, appBundleID: context.bundleID)
+                phase = .committed(preview: "Added \"\(dictTerm)\" to dictionary", wpm: 0, lowConfidenceWords: [])
+                streamingPreview = ""
+                scheduleHUDDismiss(afterMs: 1400)
+                await refreshSiliconTelemetry()
+                scheduleMemoryGovernorEviction()
+                return
             }
 
             phase = .polishing
@@ -476,7 +598,6 @@ public final class WhisperloomSessionCoordinator {
             let vaultFile = await vaultTask?.value
 
             if !processed.textToInsert.isEmpty {
-                // If user is testing inside Whisperloom's own Live Sandbox, insert directly without requiring external app focus
                 if isSandboxFocused && context.bundleID == Bundle.main.bundleIdentifier {
                     let joiner = sandboxText.isEmpty || sandboxText.hasSuffix(" ") || sandboxText.hasSuffix("\n") ? "" : " "
                     sandboxText += joiner + processed.displayText
@@ -509,23 +630,49 @@ public final class WhisperloomSessionCoordinator {
                     wasCommandMode: processed.wasCommandMode
                 )
                 store.recordHistory(record)
+                learningDB?.logDictationMetrics(wordsDictated: words, correctionsCount: 0, bundleID: context.bundleID)
+                refreshLearningMetrics()
 
-                // Non-blocking commit confirmation with WPM: user can immediately start the next dictation with 0ms cooldown!
-                phase = .committed(preview: processed.displayText, wpm: record.wordsPerMinute)
-                streamingPreview = ""
-                hudDismissTask?.cancel()
-                hudDismissTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .milliseconds(850))
-                    guard let self, !Task.isCancelled else { return }
-                    if case .committed = self.phase {
-                        self.phase = .idle
-                        self.onHUDChange?(false, nil)
+                if store.preferences.enableImplicitAXLearning,
+                   !processed.wasCommandMode,
+                   context.bundleID != Bundle.main.bundleIdentifier {
+                    let blocked = Set(store.preferences.blockedBundleIDs)
+                    implicitLearner.beginWatching(
+                        insertedText: processed.displayText,
+                        bundleID: context.bundleID,
+                        blockedBundleIDs: blocked
+                    ) { [weak self] pairs, bundle in
+                        guard let self else { return }
+                        for pair in pairs {
+                            let strongSingleHit = pair.looksLikeJargonOrProperNoun && pair.phoneticScore >= 0.78
+                            let row = self.learningDB?.recordObservation(
+                                heard: pair.heard,
+                                intended: pair.intended,
+                                category: .learned,
+                                appBundleID: bundle,
+                                explicit: false,
+                                strongProperNounMatch: strongSingleHit
+                            )
+                            self.learningDB?.logDictationMetrics(wordsDictated: 0, correctionsCount: 1, bundleID: bundle)
+                            if let row, row.isPromoted {
+                                self.addDictionaryTerm(heard: row.heard, intended: row.intended, category: .learned, appBundleID: bundle)
+                            }
+                        }
+                        self.refreshLearningMetrics()
                     }
                 }
-            } else {
-                phase = .idle
+
+                phase = .committed(
+                    preview: processed.displayText,
+                    wpm: record.wordsPerMinute,
+                    lowConfidenceWords: lowConfidenceWords
+                )
                 streamingPreview = ""
-                onHUDChange?(false, nil)
+                scheduleHUDDismiss(afterMs: lowConfidenceWords.isEmpty ? 950 : 3200)
+            } else {
+                phase = .tooQuiet
+                streamingPreview = ""
+                scheduleHUDDismiss(afterMs: 1800)
             }
 
             await refreshSiliconTelemetry()
@@ -591,17 +738,28 @@ public final class WhisperloomSessionCoordinator {
         return preferred
     }
 
-    private func presentTransientError(_ message: String) {
-        phase = .error(message)
+    private func presentPermissionRevoked(message: String, anchor: String) {
+        phase = .permissionRevoked(message: message, settingsAnchor: anchor)
         onHUDChange?(true, activeContext)
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(3.2))
-            guard let self else { return }
-            if case .error = self.phase {
+        scheduleHUDDismiss(afterMs: 6000)
+    }
+
+    private func scheduleHUDDismiss(afterMs: Int) {
+        hudDismissTask?.cancel()
+        hudDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(afterMs))
+            guard let self, !Task.isCancelled else { return }
+            if !self.phase.isRecordingOrBusy {
                 self.phase = .idle
                 self.onHUDChange?(false, nil)
             }
         }
+    }
+
+    private func presentTransientError(_ message: String) {
+        phase = .error(message)
+        onHUDChange?(true, activeContext)
+        scheduleHUDDismiss(afterMs: 3500)
     }
 
     private func scheduleMemoryGovernorEviction() {

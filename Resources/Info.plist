@@ -23,9 +23,11 @@
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>LSUIElement</key>
-    <false/>
+    <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSContactsUsageDescription</key>
+    <string>Whisperloom optionally reads contact names locally on your Mac to seed your personal speech dictionary so names spell accurately. Contact data never leaves your Mac.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Whisperloom captures microphone audio locally while dictating or taking meeting notes. Audio never leaves your Mac.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
