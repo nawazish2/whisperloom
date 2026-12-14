@@ -1,111 +1,80 @@
 import SwiftUI
 
+/// Single source of truth for macOS 26 Liquid Glass design tokens across every Whisperloom screen (Spec Section 8A).
+/// Uses native SF Pro typography, system accent color, flat crisp cards, and 8-pt spacing rhythm.
 public enum WhisperloomTheme {
-    public static let springFast = Animation.spring(response: 0.26, dampingFraction: 0.85)
-    public static let springSmooth = Animation.spring(response: 0.38, dampingFraction: 0.88)
+    public static let springFast = Animation.spring(duration: 0.24, bounce: 0.08)
+    public static let springSmooth = Animation.smooth(duration: 0.30)
 
-    /// Warm studio vermilion (Leica / Teenage Engineering hardware accent — replaces stock macOS blue).
-    public static let accent = Color(red: 0.94, green: 0.36, blue: 0.25)
-    public static let accentSoft = Color(red: 0.94, green: 0.36, blue: 0.25).opacity(0.14)
-    public static let emerald = Color(red: 0.22, green: 0.78, blue: 0.48)
+    /// Restrained system-driven accent palette (no decorative gradients or neon).
+    public static let accent = Color.accentColor
+    public static let accentSoft = Color.accentColor.opacity(0.14)
+    public static let emerald = Color.green
 
     public static func canvas(_ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 0.052, green: 0.052, blue: 0.060) // Rich warm obsidian
-            : Color(red: 0.969, green: 0.961, blue: 0.945) // Warm archival paper
+            ? Color(nsColor: .windowBackgroundColor)
+            : Color(nsColor: .windowBackgroundColor)
     }
 
     public static func sidebar(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.068, green: 0.068, blue: 0.078)
-            : Color(red: 0.937, green: 0.925, blue: 0.902)
+        Color(nsColor: .controlBackgroundColor)
     }
 
     public static func cardTop(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.098, green: 0.098, blue: 0.112)
-            : Color.white
+        scheme == .dark ? Color.white.opacity(0.045) : Color.white
     }
 
     public static func cardBottom(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.078, green: 0.078, blue: 0.090)
-            : Color(red: 0.992, green: 0.990, blue: 0.984)
+        cardTop(scheme)
     }
 
     public static func recessed(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color.white.opacity(0.036)
-            : Color.black.opacity(0.035)
+        Color.primary.opacity(scheme == .dark ? 0.06 : 0.045)
     }
 
     public static func hairline(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color.white.opacity(0.08)
-            : Color.black.opacity(0.075)
+        Color.primary.opacity(0.085)
     }
 
     public static func topSpecular(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color.white.opacity(0.14)
-            : Color.white.opacity(0.90)
+        Color.primary.opacity(0.085)
     }
 
     public static func primaryInk(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.955, green: 0.950, blue: 0.935) // Warm ivory
-            : Color(red: 0.095, green: 0.095, blue: 0.105) // Deep espresso ink
+        Color.primary
     }
 
     public static func secondaryInk(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.60, green: 0.60, blue: 0.64)
-            : Color(red: 0.42, green: 0.41, blue: 0.39)
+        Color.secondary
     }
 
     public static func tertiaryInk(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.40, green: 0.40, blue: 0.44)
-            : Color(red: 0.58, green: 0.57, blue: 0.54)
+        Color.primary.opacity(0.42)
     }
 
-    // MARK: - Editorial Typography
+    // MARK: - SF Pro Type Scale (Spec Section 8A)
 
-    public static func displayTitle(_ size: CGFloat = 30) -> Font {
-        .system(size: size, weight: .medium, design: .serif)
+    public static func displayTitle(_ size: CGFloat = 24) -> Font {
+        .system(size: min(size, 26), weight: .semibold)
     }
 
-    public static func editorialNumber(_ size: CGFloat = 26) -> Font {
-        .system(size: size, weight: .regular, design: .serif)
+    public static func editorialNumber(_ size: CGFloat = 24) -> Font {
+        .system(size: size, weight: .semibold).monospacedDigit()
     }
 }
 
-/// Subtle warm studio ambient atmosphere behind the main canvas.
+/// Clean native macOS window canvas (no decorative radial gradients).
 public struct AmbientCanvasBackground: View {
-    @Environment(\.colorScheme) private var scheme
-
     public init() {}
 
     public var body: some View {
-        ZStack {
-            WhisperloomTheme.canvas(scheme)
-
-            RadialGradient(
-                colors: [
-                    WhisperloomTheme.accent.opacity(scheme == .dark ? 0.055 : 0.045),
-                    Color.clear
-                ],
-                center: UnitPoint(x: 0.55, y: 0.0),
-                startRadius: 20,
-                endRadius: 520
-            )
-            .allowsHitTesting(false)
-        }
-        .ignoresSafeArea()
+        Color(nsColor: .windowBackgroundColor)
+            .ignoresSafeArea()
     }
 }
 
-/// Elevated tactile surface with top-lit specular hairline and gentle ambient shadow.
+/// Flat, crisp native macOS 26 card container with 12-pt continuous corners and 1-pt hairline border.
 public struct WhisperloomSurface<Content: View>: View {
     @Environment(\.colorScheme) private var scheme
     private let padding: CGFloat
@@ -113,12 +82,12 @@ public struct WhisperloomSurface<Content: View>: View {
     private let content: Content
 
     public init(
-        padding: CGFloat = 18,
-        cornerRadius: CGFloat = 16,
+        padding: CGFloat = 16,
+        cornerRadius: CGFloat = 12,
         @ViewBuilder content: () -> Content
     ) {
         self.padding = padding
-        self.cornerRadius = cornerRadius
+        self.cornerRadius = min(cornerRadius, 14)
         self.content = content()
     }
 
@@ -128,36 +97,18 @@ public struct WhisperloomSurface<Content: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [WhisperloomTheme.cardTop(scheme), WhisperloomTheme.cardBottom(scheme)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
+                    .fill(WhisperloomTheme.cardTop(scheme))
                     .overlay {
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: [WhisperloomTheme.topSpecular(scheme), WhisperloomTheme.hairline(scheme)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
-                                lineWidth: 0.65
-                            )
+                            .strokeBorder(WhisperloomTheme.hairline(scheme), lineWidth: 1)
                     }
-                    .shadow(
-                        color: .black.opacity(scheme == .dark ? 0.32 : 0.05),
-                        radius: scheme == .dark ? 18 : 12,
-                        y: scheme == .dark ? 8 : 4
-                    )
             }
     }
 }
 
-/// Tactile primary pill button — warm ivory in dark mode, deep ink in light mode (zero stock macOS blue).
+/// High-contrast native macOS primary capsule action button.
 public struct WhisperloomPrimaryButton: View {
-    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let title: String
     let icon: String?
     var isDestructiveActive: Bool = false
@@ -179,49 +130,33 @@ public struct WhisperloomPrimaryButton: View {
 
     public var body: some View {
         Button(action: action) {
-            HStack(spacing: 7) {
+            HStack(spacing: 6) {
                 if let icon {
                     Image(systemName: icon)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(isDestructiveActive ? Color.white : WhisperloomTheme.accent)
+                        .font(.system(size: 11.5, weight: .semibold))
                 }
                 Text(title)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(foreground)
+                    .font(.system(size: 13, weight: .semibold))
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8.5)
+            .foregroundStyle(.white)
+            .padding(.horizontal, 15)
+            .padding(.vertical, 8)
             .background {
                 Capsule(style: .continuous)
-                    .fill(background)
-                    .shadow(
-                        color: (isDestructiveActive ? WhisperloomTheme.accent : Color.black).opacity(isHovered ? 0.28 : 0.16),
-                        radius: isHovered ? 12 : 6,
-                        y: isHovered ? 4 : 2
-                    )
+                    .fill(isDestructiveActive ? Color.red : Color.accentColor)
+                    .brightness(isHovered ? 0.05 : 0)
             }
-            .scaleEffect(isHovered ? 1.015 : 1.0)
+            .scaleEffect(isHovered && !reduceMotion ? 1.01 : 1.0)
         }
         .buttonStyle(.plain)
         .onHover { hovering in
-            withAnimation(WhisperloomTheme.springFast) { isHovered = hovering }
+            withAnimation(.smooth(duration: 0.16)) { isHovered = hovering }
         }
-    }
-
-    private var background: Color {
-        if isDestructiveActive { return WhisperloomTheme.accent }
-        return scheme == .dark ? Color(red: 0.955, green: 0.948, blue: 0.930) : Color(red: 0.10, green: 0.10, blue: 0.115)
-    }
-
-    private var foreground: Color {
-        if isDestructiveActive { return .white }
-        return scheme == .dark ? Color(red: 0.07, green: 0.07, blue: 0.08) : Color(red: 0.97, green: 0.96, blue: 0.94)
     }
 }
 
-/// Sculpted keycap badge with subtle tactile bottom ledge.
+/// Crisp native keyboard shortcut cap badge.
 public struct KeycapBadge: View {
-    @Environment(\.colorScheme) private var scheme
     let label: String
 
     public init(_ label: String) {
@@ -230,25 +165,20 @@ public struct KeycapBadge: View {
 
     public var body: some View {
         Text(label)
-            .font(.system(size: 10.5, weight: .medium, design: .rounded))
-            .foregroundStyle(WhisperloomTheme.secondaryInk(scheme))
-            .padding(.horizontal, 7.5)
-            .padding(.vertical, 3)
-            .background {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(WhisperloomTheme.recessed(scheme))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(WhisperloomTheme.hairline(scheme), lineWidth: 0.6)
-                    }
-                    .shadow(color: .black.opacity(scheme == .dark ? 0.4 : 0.06), radius: 0, y: 1)
+            .font(.callout.weight(.medium))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(Color.primary.opacity(0.07), in: .rect(cornerRadius: 5, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
             }
     }
 }
 
-/// Subtle concentric acoustic rings emblem used in empty studio states.
+/// Restrained empty-state icon emblem.
 public struct AcousticRingsEmblem: View {
-    @Environment(\.colorScheme) private var scheme
     var icon: String = "waveform"
 
     public init(icon: String = "waveform") {
@@ -256,44 +186,24 @@ public struct AcousticRingsEmblem: View {
     }
 
     public var body: some View {
-        ZStack {
-            ForEach([84.0, 62.0, 42.0], id: \.self) { diameter in
-                Circle()
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                WhisperloomTheme.accent.opacity(diameter == 42 ? 0.35 : 0.14),
-                                WhisperloomTheme.hairline(scheme).opacity(0.4)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.75
-                    )
-                    .frame(width: diameter, height: diameter)
-            }
-
-            Circle()
-                .fill(WhisperloomTheme.accentSoft)
-                .frame(width: 40, height: 40)
-
-            Image(systemName: icon)
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(WhisperloomTheme.accent)
-        }
+        Image(systemName: icon)
+            .font(.system(size: 22, weight: .regular))
+            .foregroundStyle(.secondary)
+            .frame(width: 48, height: 48)
+            .background(Color.primary.opacity(0.05), in: .circle)
     }
 }
 
-/// GPU-accelerated 24-band Bark vocal formant visualizer rendered via SwiftUI `Canvas`.
+/// Fallback static spectrum canvas (live HUD uses hardware `CALayerWaveformView`).
 public struct BarkSpectrumCanvas: View {
     let bands: [Float]
-    var accent: Color = WhisperloomTheme.accent
+    var accent: Color = .accentColor
     var barWidth: CGFloat = 2.2
     var spacing: CGFloat = 2.2
 
     public init(
         bands: [Float],
-        accent: Color = WhisperloomTheme.accent,
+        accent: Color = .accentColor,
         barWidth: CGFloat = 2.2,
         spacing: CGFloat = 2.2
     ) {
@@ -320,7 +230,7 @@ public struct BarkSpectrumCanvas: View {
                 let x = startX + CGFloat(i) * (barWidth + spacing)
                 let rect = CGRect(x: x, y: midY - height * 0.5, width: barWidth, height: height)
                 let path = Path(roundedRect: rect, cornerRadius: barWidth * 0.5)
-                let opacity = Double(0.32 + 0.68 * min(level * 1.25, 1.0))
+                let opacity = Double(0.35 + 0.65 * min(level * 1.25, 1.0))
                 context.fill(path, with: .color(accent.opacity(opacity)))
             }
         }

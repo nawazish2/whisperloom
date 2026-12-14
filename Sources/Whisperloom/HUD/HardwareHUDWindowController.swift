@@ -3,9 +3,10 @@ import WhisperloomCore
 import SwiftUI
 
 /// Controls the non-activating hardware HUD panel.
-/// Supports MacBook Notch Fusion (pure `#000000` OLED extension flush with `safeAreaInsets.top`),
-/// Caret-Anchored Double-Bezel Capsule (tracking `AXContextHarvester` caret coordinates),
-/// and Floating Dock Pill.
+/// Pre-creates the `NSPanel` at launch (< 100 ms reveal) and supports:
+/// 1. Bottom-Center Jewel Liquid Glass Capsule + floating live transcript bubble above it
+/// 2. Caret-Anchored Liquid Glass Capsule (tracking `AXContextHarvester` caret coordinates)
+/// 3. MacBook Hardware Notch Fusion flush with `safeAreaInsets.top`
 @MainActor
 final class HardwareHUDWindowController {
     private var panel: NonActivatingHUDPanel?
@@ -15,10 +16,11 @@ final class HardwareHUDWindowController {
     private(set) var hardwareNotchWidth: CGFloat = 188
     private(set) var hardwareNotchHeight: CGFloat = 32
 
+    private static let capsulePanelSize = NSSize(width: 420, height: 156)
+
     init(coordinator: WhisperloomSessionCoordinator) {
         self.coordinator = coordinator
-        // Pre-create NSPanel at launch (Spec Section 8) so hotkey-to-pill reveal stays well under 100ms
-        _ = ensurePanel(size: NSSize(width: 416, height: 68))
+        _ = ensurePanel(size: Self.capsulePanelSize)
     }
 
     func updateVisibility(_ visible: Bool, context: ActiveAppContext?) {
@@ -46,8 +48,8 @@ final class HardwareHUDWindowController {
         }
 
         let panelSize = useNotch
-            ? NSSize(width: max(360, hardwareNotchWidth + 176), height: hardwareNotchHeight + 48)
-            : NSSize(width: 416, height: 68)
+            ? NSSize(width: max(360, hardwareNotchWidth + 188), height: hardwareNotchHeight + 48)
+            : Self.capsulePanelSize
 
         let panel = ensurePanel(size: panelSize)
         hostingView?.rootView = HardwareHUDContainerView(
@@ -57,6 +59,7 @@ final class HardwareHUDWindowController {
             notchHeight: hardwareNotchHeight
         )
         panel.setContentSize(panelSize)
+        panel.level = useNotch ? (.statusBar + 2) : .floating
 
         if let screen {
             let origin = computeOrigin(
@@ -84,7 +87,7 @@ final class HardwareHUDWindowController {
     private func dismiss() {
         guard let panel, panel.isVisible else { return }
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.15
+            ctx.duration = 0.14
             ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
             panel.animator().alphaValue = 0
         }, completionHandler: { [weak panel] in
@@ -115,12 +118,12 @@ final class HardwareHUDWindowController {
         )
         created.contentView = host
         created.isFloatingPanel = true
-        // Above menu bar when fusing with physical MacBook notch
-        created.level = .statusBar + 2
+        created.level = .floating
         created.backgroundColor = .clear
         created.isOpaque = false
         created.hasShadow = false
         created.hidesOnDeactivate = false
+        created.isReleasedWhenClosed = false
         created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         created.isMovableByWindowBackground = false
 
@@ -157,17 +160,17 @@ final class HardwareHUDWindowController {
         let visible = screen.visibleFrame
         if style == .caretCapsule, let caret = caretRect {
             var x = caret.midX - panelSize.width * 0.5
-            var y = caret.maxY + 12
-            if y + panelSize.height > visible.maxY - 8 {
-                y = caret.minY - panelSize.height - 12
+            var y = caret.maxY + 8
+            if y + 54 > visible.maxY - 8 {
+                y = caret.minY - 54
             }
             x = min(max(x, visible.minX + 12), visible.maxX - panelSize.width - 12)
-            y = min(max(y, visible.minY + 16), visible.maxY - panelSize.height - 12)
+            y = min(max(y, visible.minY + 12), visible.maxY - panelSize.height - 8)
             return NSPoint(x: round(x), y: round(y))
         }
 
         let x = visible.midX - panelSize.width * 0.5
-        let y = visible.minY + 28
+        let y = visible.minY + 12
         return NSPoint(x: round(x), y: round(y))
     }
 }

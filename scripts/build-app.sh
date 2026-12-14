@@ -37,6 +37,9 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}" "${FRAMEWORKS_DIR}"
 
 cp "${BIN_PATH}" "${MACOS_DIR}/${APP_NAME}"
 cp "${ROOT_DIR}/Resources/Info.plist" "${CONTENTS}/Info.plist"
+if [[ -f "${ROOT_DIR}/Resources/AppIcon.icns" ]]; then
+    cp "${ROOT_DIR}/Resources/AppIcon.icns" "${RESOURCES_DIR}/AppIcon.icns"
+fi
 
 # Copy any SwiftPM resource bundles (e.g. FluidAudio resource bundles)
 shopt -s nullglob

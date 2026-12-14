@@ -5,7 +5,7 @@ import Observation
 public struct PreferencesPayload: Codable, Sendable {
     public var selectedEngine: EngineKind = .appleDictationANE
     public var memoryPolicy: MemoryPolicy = .zeroIdle
-    public var hudStyle: HUDSurfaceStyle = .notchFusion
+    public var hudStyle: HUDSurfaceStyle = .minimalBottom
     public var appearanceTheme: AppearanceTheme = .system
     public var shortcut: TriggerShortcut = .optionSpace
     public var doubleTapLock: Bool = true
@@ -30,7 +30,7 @@ public struct PreferencesPayload: Codable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         selectedEngine = try c.decodeIfPresent(EngineKind.self, forKey: .selectedEngine) ?? .appleDictationANE
         memoryPolicy = try c.decodeIfPresent(MemoryPolicy.self, forKey: .memoryPolicy) ?? .zeroIdle
-        hudStyle = try c.decodeIfPresent(HUDSurfaceStyle.self, forKey: .hudStyle) ?? .notchFusion
+        hudStyle = try c.decodeIfPresent(HUDSurfaceStyle.self, forKey: .hudStyle) ?? .minimalBottom
         appearanceTheme = try c.decodeIfPresent(AppearanceTheme.self, forKey: .appearanceTheme) ?? .system
         shortcut = try c.decodeIfPresent(TriggerShortcut.self, forKey: .shortcut) ?? .optionSpace
         doubleTapLock = try c.decodeIfPresent(Bool.self, forKey: .doubleTapLock) ?? true

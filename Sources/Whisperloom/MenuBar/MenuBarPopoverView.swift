@@ -3,7 +3,6 @@ import SwiftUI
 import WhisperloomCore
 
 struct MenuBarPopoverView: View {
-    @Environment(\.colorScheme) private var scheme
     @Environment(\.openWindow) private var openWindow
     let coordinator: WhisperloomSessionCoordinator
     @Binding var selectedSection: WorkspaceSection
@@ -13,18 +12,17 @@ struct MenuBarPopoverView: View {
             HStack {
                 HStack(spacing: 7) {
                     Circle()
-                        .fill(coordinator.phase.isRecordingOrBusy ? WhisperloomTheme.accent : (coordinator.permissions.coreDictationReady ? WhisperloomTheme.emerald : WhisperloomTheme.accent))
-                        .frame(width: 6.5, height: 6.5)
+                        .fill(coordinator.phase.isRecordingOrBusy ? Color.red : (coordinator.permissions.coreDictationReady ? Color.green : Color.orange))
+                        .frame(width: 7, height: 7)
                     Text("Whisperloom")
-                        .font(WhisperloomTheme.displayTitle(16))
-                        .foregroundStyle(WhisperloomTheme.primaryInk(scheme))
+                        .font(.headline)
                 }
 
                 Spacer()
 
                 Text(String(format: "%.0f MB", coordinator.footprintMB))
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(WhisperloomTheme.secondaryInk(scheme))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
             }
 
             Button {
@@ -32,28 +30,22 @@ struct MenuBarPopoverView: View {
             } label: {
                 HStack {
                     Image(systemName: coordinator.phase.isRecordingOrBusy ? "stop.fill" : "mic.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(WhisperloomTheme.accent)
+                        .foregroundStyle(coordinator.phase.isRecordingOrBusy ? Color.red : Color.accentColor)
                     Text(coordinator.phase.isRecordingOrBusy ? "Stop & Paste" : "Start Dictation")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(WhisperloomTheme.primaryInk(scheme))
+                        .font(.callout.weight(.medium))
                     Spacer()
                     KeycapBadge(coordinator.store.preferences.shortcut.pillGlyph)
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 9)
-                .background(WhisperloomTheme.recessed(scheme), in: .rect(cornerRadius: 10))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(WhisperloomTheme.hairline(scheme), lineWidth: 0.5)
-                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.primary.opacity(0.06), in: .rect(cornerRadius: 8, style: .continuous))
             }
             .buttonStyle(.plain)
 
             if !coordinator.store.history.isEmpty {
-                Rectangle().fill(WhisperloomTheme.hairline(scheme)).frame(height: 0.5)
+                Divider()
 
-                VStack(spacing: 5) {
+                VStack(spacing: 4) {
                     ForEach(coordinator.store.history.prefix(4)) { rec in
                         if !rec.finalText.isEmpty {
                             Button {
@@ -62,19 +54,18 @@ struct MenuBarPopoverView: View {
                             } label: {
                                 HStack(alignment: .top, spacing: 8) {
                                     Text(rec.finalText)
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(WhisperloomTheme.primaryInk(scheme))
+                                        .font(.callout)
                                         .lineLimit(2)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                     if rec.wordsPerMinute > 0 {
                                         Text("\(rec.wordsPerMinute)")
-                                            .font(.system(size: 10, design: .monospaced))
-                                            .foregroundStyle(WhisperloomTheme.tertiaryInk(scheme))
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.tertiary)
                                     }
                                 }
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 6.5)
-                                .background(WhisperloomTheme.recessed(scheme), in: .rect(cornerRadius: 8))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .background(Color.primary.opacity(0.045), in: .rect(cornerRadius: 7, style: .continuous))
                             }
                             .buttonStyle(.plain)
                             .help("Click to copy")
@@ -83,15 +74,14 @@ struct MenuBarPopoverView: View {
                 }
             }
 
-            Rectangle().fill(WhisperloomTheme.hairline(scheme)).frame(height: 0.5)
+            Divider()
 
             HStack {
                 Button("Open Whisperloom") {
                     openWorkspace(.home)
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(WhisperloomTheme.primaryInk(scheme))
+                .font(.callout.weight(.medium))
 
                 Spacer()
 
@@ -99,8 +89,8 @@ struct MenuBarPopoverView: View {
                     openWorkspace(.settings)
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 12))
-                .foregroundStyle(WhisperloomTheme.secondaryInk(scheme))
+                .font(.callout)
+                .foregroundStyle(.secondary)
 
                 Spacer()
 
@@ -108,8 +98,8 @@ struct MenuBarPopoverView: View {
                     NSApplication.shared.terminate(nil)
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 12))
-                .foregroundStyle(WhisperloomTheme.secondaryInk(scheme))
+                .font(.callout)
+                .foregroundStyle(.secondary)
             }
         }
         .padding(14)

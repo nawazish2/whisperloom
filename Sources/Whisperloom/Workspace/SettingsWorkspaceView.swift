@@ -69,7 +69,6 @@ struct SettingsWorkspaceView: View {
                                 }
                             }
                             .labelsHidden()
-                            .tint(WhisperloomTheme.primaryInk(scheme))
                             .frame(width: 210)
                             .onChange(of: store.preferences.shortcut) {
                                 coordinator.syncShortcutAndPermissions()
@@ -166,7 +165,6 @@ struct SettingsWorkspaceView: View {
                                 }
                             }
                             .labelsHidden()
-                            .tint(WhisperloomTheme.primaryInk(scheme))
                             .frame(width: 210)
                         }
 
@@ -374,24 +372,11 @@ struct SettingsWorkspaceView: View {
                         .foregroundStyle(WhisperloomTheme.tertiaryInk(scheme))
                 }
             } else {
-                Button {
+                Button(isInstalling ? "Installing..." : "Download") {
                     coordinator.downloadAndActivate(kind)
-                } label: {
-                    Text(isInstalling ? "Installing..." : "Download")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(isInstalling ? WhisperloomTheme.secondaryInk(scheme) : WhisperloomTheme.primaryInk(scheme))
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5)
-                        .background {
-                            Capsule(style: .continuous)
-                                .fill(WhisperloomTheme.recessed(scheme))
-                                .overlay {
-                                    Capsule(style: .continuous)
-                                        .strokeBorder(WhisperloomTheme.hairline(scheme), lineWidth: 0.6)
-                                }
-                        }
                 }
-                .buttonStyle(.plain)
+                .controlSize(.small)
+                .buttonStyle(.bordered)
                 .disabled(coordinator.installProgress != nil)
             }
         }

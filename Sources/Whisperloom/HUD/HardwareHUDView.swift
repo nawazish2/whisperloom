@@ -308,7 +308,7 @@ private struct NotchWingShape: Shape {
     }
 }
 
-// MARK: - 2. Native macOS 26 Liquid Glass Capsule HUD (All States + Cancel Undo + Unpasted + Accessibility)
+// MARK: - 2. Compact Jewel macOS 26 Liquid Glass Pill + Floating Live Transcript Bubble
 
 private struct LiquidGlassCapsuleHUDView: View {
     @Environment(\.colorScheme) private var scheme
@@ -318,198 +318,232 @@ private struct LiquidGlassCapsuleHUDView: View {
 
     let coordinator: WhisperloomSessionCoordinator
 
+    private var spring: Animation? {
+        reduceMotion ? nil : .spring(duration: 0.24, bounce: 0.08)
+    }
+
+    private var swapTransition: AnyTransition {
+        reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.92, anchor: .bottom))
+    }
+
     var body: some View {
-        GlassEffectContainer(spacing: 8) {
-            pillContent
-                .padding(.horizontal, 16)
-                .frame(width: 404, height: 50)
-                .modifier(LiquidGlassSurfaceModifier(
-                    reduceTransparency: reduceTransparency,
-                    increasedContrast: contrast == .increased
-                ))
-                .shadow(color: .black.opacity(scheme == .dark ? 0.24 : 0.10), radius: 12, y: 5)
-                .padding(8)
-        }
-        .animation(reduceMotion ? .easeOut(duration: 0.1) : WhisperloomTheme.springFast, value: coordinator.phase)
-    }
+        VStack(alignment: .center, spacing: 7) {
+            Spacer(minLength: 0)
 
-    private var pillContent: some View {
-        HStack(spacing: 12) {
-            leadingStatus
-
-            VStack(alignment: .leading, spacing: 2) {
-                if case .committed(let preview, let wpm, let lowConf) = coordinator.phase, !lowConf.isEmpty {
-                    HStack(spacing: 6) {
-                        Text(wpm > 0 ? "\(wpm) WPM" : "Inserted")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.primary)
-
-                        Text("· Tap to save:")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-
-                        ForEach(lowConf.prefix(2)) { item in
-                            Button {
-                                coordinator.addDictionaryTerm(heard: item.word, intended: item.word, category: .learned)
-                            } label: {
-                                Text(item.word)
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .underline(true, color: .accentColor)
-                                    .foregroundStyle(.primary)
-                            }
-                            .buttonStyle(.plain)
-                            .help("Add \"\(item.word)\" to dictionary")
-                        }
-                    }
-                    .lineLimit(1)
-                    .accessibilityLabel("Inserted \(preview)")
-                } else if case .listening = coordinator.phase, !coordinator.liveTranscript.isEmpty {
-                    let live = coordinator.liveTranscript
-                    let sep = (live.confirmed.isEmpty || live.hypothesis.isEmpty) ? "" : " "
-                    let confirmed = Text(live.confirmed).foregroundStyle(.primary)
-                    let hypothesis = Text(live.hypothesis).foregroundStyle(.secondary)
-                    Text("\(confirmed)\(sep)\(hypothesis)")
-                        .font(.system(size: 13, weight: .medium))
-                        .lineLimit(1)
-                        .truncationMode(.head)
-
-                    if let sub = subtitleText {
-                        Text(sub)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                } else {
-                    Text(primaryTitle)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.head)
-
-                    if let sub = subtitleText {
-                        Text(sub)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
+            // Separate floating live transcript bubble above the compact pill (confirmed bright + provisional dimmed)
+            if coordinator.phase.isRecordingOrBusy, !coordinator.liveTranscript.isEmpty {
+                livePreviewBubble
+                    .transition(swapTransition)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
 
-            trailingAccessory
+            // Compact morphing Liquid Glass jewel capsule
+            GlassEffectContainer(spacing: 8) {
+                capsuleBody
+                    .modifier(LiquidGlassPillModifier(
+                        cornerRadius: pillCornerRadius,
+                        reduceTransparency: reduceTransparency,
+                        increasedContrast: contrast == .increased
+                    ))
+                    .shadow(color: .black.opacity(scheme == .dark ? 0.32 : 0.14), radius: 10, y: 4)
+            }
         }
+        .padding(.bottom, 10)
+        .padding(.horizontal, 12)
+        .frame(width: 420, height: 156, alignment: .bottom)
+        .animation(spring, value: coordinator.phase)
+        .animation(spring, value: coordinator.liveTranscript.isEmpty)
     }
 
-    @ViewBuilder
-    private var leadingStatus: some View {
+    private var pillCornerRadius: CGFloat {
         switch coordinator.phase {
-        case .listening(_, let isCommand):
-            Circle()
-                .fill(isCommand ? Color.orange : Color.red)
-                .frame(width: 8, height: 8)
-                .frame(width: 18, height: 18)
-                .accessibilityLabel(isCommand ? "Command mode listening" : "Listening")
-        case .warmingEngine, .transcribing, .polishing:
-            Image(systemName: "waveform")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.tint)
-                .frame(width: 18, height: 18)
-        case .tooQuiet:
-            Image(systemName: "mic.slash")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.orange)
-                .frame(width: 18, height: 18)
-        case .cancelled:
-            Image(systemName: "arrow.uturn.backward.circle.fill")
-                .font(.system(size: 15))
-                .foregroundStyle(.secondary)
-                .frame(width: 18, height: 18)
-        case .unpasted:
-            Image(systemName: "doc.on.clipboard")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.orange)
-                .frame(width: 18, height: 18)
-        case .committed:
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 16))
-                .foregroundStyle(.green)
-                .symbolEffect(.bounce, value: coordinator.phase)
-                .frame(width: 18, height: 18)
-        case .permissionRevoked, .error:
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 14))
-                .foregroundStyle(.orange)
-                .frame(width: 18, height: 18)
+        case .listening, .warmingEngine, .transcribing, .polishing, .tooQuiet, .committed:
+            return 16
+        case .cancelled, .unpasted, .permissionRevoked, .error:
+            return 18
         case .idle:
-            EmptyView()
+            return 14
         }
     }
 
+    private var livePreviewBubble: some View {
+        let live = coordinator.liveTranscript
+        let sep = (live.confirmed.isEmpty || live.hypothesis.isEmpty) ? "" : " "
+        let confirmed = Text(live.confirmed).foregroundStyle(.primary)
+        let hypothesis = Text(live.hypothesis).foregroundStyle(.secondary)
+
+        return Text("\(confirmed)\(sep)\(hypothesis)")
+            .font(.system(size: 13, weight: .regular))
+            .lineLimit(2)
+            .truncationMode(.head)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: 348, alignment: .leading)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 8)
+            .modifier(LiquidGlassPillModifier(
+                cornerRadius: 14,
+                reduceTransparency: reduceTransparency,
+                increasedContrast: contrast == .increased
+            ))
+            .allowsHitTesting(false)
+            .accessibilityLabel("Live transcript")
+    }
+
     @ViewBuilder
-    private var trailingAccessory: some View {
+    private var capsuleBody: some View {
         switch coordinator.phase {
-        case .listening(let locked, let isCommand):
+        case .warmingEngine:
             HStack(spacing: 8) {
+                Circle()
+                    .fill(Color.primary.opacity(0.45))
+                    .frame(width: 6, height: 6)
+                LiquidGlassShimmerBar()
+                    .frame(width: 58, height: 4)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 30)
+
+        case .listening(let locked, let isCommand):
+            HStack(spacing: 7) {
+                if locked {
+                    Button {
+                        coordinator.cancelActiveDictation()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20, height: 20)
+                            .background(Color.primary.opacity(0.10), in: .circle)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Cancel dictation (Esc)")
+                    .accessibilityLabel("Cancel dictation")
+                } else {
+                    Circle()
+                        .fill(isCommand ? Color.orange : Color.red)
+                        .frame(width: 6.5, height: 6.5)
+                        .accessibilityLabel(isCommand ? "Command mode listening" : "Listening")
+                }
+
                 CALayerWaveformView(
                     bands: coordinator.spectrumBands,
                     rms: coordinator.rmsEnergy,
-                    barCount: 20,
+                    barCount: locked ? 11 : 14,
                     barWidth: 2.0,
-                    barSpacing: 1.7,
+                    barSpacing: 2.1,
                     color: isCommand ? .systemOrange : (scheme == .dark ? .white : .labelColor),
                     style: .scrollingTrace
                 )
-                .frame(width: 74, height: 18)
-
-                Text(formatElapsed(coordinator.recordingElapsedSeconds))
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                .frame(width: locked ? 46 : 58, height: 16)
 
                 if locked {
                     Button {
                         coordinator.toggleDictationFromUI()
                     } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 17))
-                            .foregroundStyle(.tint)
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 20, height: 20)
+                            .background(Color.accentColor, in: .circle)
                     }
                     .buttonStyle(.plain)
+                    .help("Finish dictation")
                     .accessibilityLabel("Finish dictation")
                 }
-
-                Button {
-                    coordinator.cancelActiveDictation()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 18, height: 18)
-                        .background(Color.primary.opacity(0.08), in: .circle)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Cancel dictation")
             }
+            .padding(.horizontal, locked ? 6 : 12)
+            .frame(height: 30)
 
-        case .warmingEngine, .transcribing, .polishing:
-            LiquidGlassShimmerBar()
-                .frame(width: 72, height: 5)
+        case .transcribing, .polishing:
+            HStack(spacing: 8) {
+                Image(systemName: "waveform")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.tint)
+                LiquidGlassShimmerBar()
+                    .frame(width: 66, height: 4.5)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 30)
+            .accessibilityLabel("Transcribing")
+
+        case .tooQuiet:
+            HStack(spacing: 8) {
+                Image(systemName: "mic.slash")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.orange)
+                Text("No speech heard")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.primary)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 32)
+
+        case .committed(let preview, let wpm, let lowConf):
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(.green)
+                    .symbolEffect(.bounce, value: coordinator.phase)
+
+                if !lowConf.isEmpty {
+                    Text(wpm > 0 ? "\(wpm) WPM" : "Inserted")
+                        .font(.system(size: 12, weight: .semibold))
+                        .monospacedDigit()
+                    Text("·")
+                        .foregroundStyle(.tertiary)
+                    ForEach(lowConf.prefix(2)) { item in
+                        Button {
+                            coordinator.addDictionaryTerm(heard: item.word, intended: item.word, category: .learned)
+                        } label: {
+                            Text(item.word)
+                                .font(.system(size: 12, weight: .medium))
+                                .underline(true, color: .accentColor)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Add \"\(item.word)\" to dictionary")
+                    }
+                } else {
+                    Text(wpm > 0 ? "\(wpm) WPM" : "Inserted")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .monospacedDigit()
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 32)
+            .accessibilityLabel("Inserted \(preview)")
 
         case .cancelled(let canUndo):
-            if canUndo {
-                Button("Undo") {
-                    coordinator.undoCancelledDictation()
+            HStack(spacing: 12) {
+                Text("Dictation cancelled")
+                    .font(.system(size: 12.5, weight: .medium))
+                if canUndo {
+                    Button("Undo") {
+                        coordinator.undoCancelledDictation()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                } else {
+                    Button("Dismiss") {
+                        coordinator.dismissHUDCard()
+                    }
+                    .controlSize(.small)
                 }
-                .controlSize(.small)
-                .buttonStyle(.borderedProminent)
-            } else {
-                Button("Dismiss") {
-                    coordinator.dismissHUDCard()
-                }
-                .controlSize(.small)
             }
+            .padding(.horizontal, 14)
+            .frame(height: 38)
 
         case .unpasted(let text):
-            HStack(spacing: 6) {
+            HStack(spacing: 10) {
+                Image(systemName: "doc.on.clipboard")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Copied, not pasted")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text("Press ⌘V or allow Accessibility")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
                 Button("Copy") {
                     coordinator.copyUnpastedText(text)
                 }
@@ -521,88 +555,63 @@ private struct LiquidGlassCapsuleHUDView: View {
                 .controlSize(.small)
                 .buttonStyle(.borderedProminent)
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
 
-        case .permissionRevoked(_, let anchor):
-            Button("Fix") {
-                coordinator.permissions.openSystemPane(anchor)
+        case .permissionRevoked(let msg, let anchor):
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.orange)
+                Text(msg)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .lineLimit(1)
+                Button("Fix") {
+                    coordinator.permissions.openSystemPane(anchor)
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
             }
-            .controlSize(.small)
-            .buttonStyle(.borderedProminent)
+            .padding(.horizontal, 14)
+            .frame(height: 38)
 
-        default:
+        case .error(let msg):
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.orange)
+                Text(msg)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .lineLimit(2)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+
+        case .idle:
             EmptyView()
         }
     }
-
-    private var primaryTitle: String {
-        switch coordinator.phase {
-        case .warmingEngine:
-            return "Listening..."
-        case .listening(_, let isCommand):
-            if !coordinator.streamingPreview.isEmpty {
-                return coordinator.streamingPreview
-            }
-            return isCommand ? "Edit selection..." : "Listening"
-        case .transcribing:
-            return "Transcribing..."
-        case .polishing:
-            return "Refining..."
-        case .tooQuiet:
-            return "No speech heard. Speak a bit closer."
-        case .cancelled(let canUndo):
-            return canUndo ? "Dictation cancelled" : "Cancelled"
-        case .unpasted:
-            return "Copied, not pasted"
-        case .committed(_, let wpm, _):
-            return wpm > 0 ? "\(wpm) WPM · Inserted" : "Inserted"
-        case .permissionRevoked(let msg, _):
-            return msg
-        case .error(let msg):
-            return msg
-        case .idle:
-            return "Ready"
-        }
-    }
-
-    private var subtitleText: String? {
-        switch coordinator.phase {
-        case .listening(let locked, _):
-            let key = coordinator.store.preferences.shortcut.pillGlyph
-            return locked ? "Tap \(key) to finish" : "Release \(key) to paste"
-        case .cancelled(let canUndo):
-            return canUndo ? "Click Undo within 5s to transcribe anyway" : nil
-        case .unpasted:
-            return "Press ⌘V to paste, or allow Accessibility"
-        default:
-            return nil
-        }
-    }
-
-    private func formatElapsed(_ sec: TimeInterval) -> String {
-        let s = max(0, Int(sec))
-        return String(format: "%d:%02d", s / 60, s % 60)
-    }
 }
 
-private struct LiquidGlassSurfaceModifier: ViewModifier {
+private struct LiquidGlassPillModifier: ViewModifier {
+    let cornerRadius: CGFloat
     let reduceTransparency: Bool
     let increasedContrast: Bool
 
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         if reduceTransparency {
             content
-                .background(Color(nsColor: .windowBackgroundColor), in: .capsule)
+                .background(Color(nsColor: .windowBackgroundColor), in: shape)
                 .overlay {
-                    Capsule(style: .continuous)
-                        .strokeBorder(Color.primary.opacity(increasedContrast ? 0.45 : 0.18), lineWidth: increasedContrast ? 1.2 : 0.75)
+                    shape.strokeBorder(Color.primary.opacity(increasedContrast ? 0.5 : 0.18), lineWidth: increasedContrast ? 1.2 : 0.75)
                 }
         } else {
             content
-                .glassEffect(.regular, in: .capsule)
+                .glassEffect(.regular, in: shape)
                 .overlay {
                     if increasedContrast {
-                        Capsule(style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.40), lineWidth: 1.0)
+                        shape.strokeBorder(Color.primary.opacity(0.45), lineWidth: 1.0)
                     }
                 }
         }

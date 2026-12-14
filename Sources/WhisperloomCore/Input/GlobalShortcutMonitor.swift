@@ -1,9 +1,13 @@
+import AppKit
 import ApplicationServices
 import Carbon
 import Foundation
+import IOKit.hidsystem
 
-/// Global hotkey engine supporting both `⌥ Space` (consuming the Space keystroke cleanly so no stray space is typed)
-/// and single-modifier triggers (`Right ⌥`, `Fn`, `Right ⌘`, `Right ⌃`) with hold-to-talk, double-tap lock, and `Esc` cancel.
+/// Bulletproof global hotkey engine:
+/// - For `⌥ Space`, uses Carbon `RegisterEventHotKey` so it works immediately with ZERO Accessibility or Input Monitoring permissions.
+/// - For single-modifier triggers (`Fn`, `Right ⌥`, `Right ⌘`, `Right ⌃`), uses hardware device-mask `NSEvent` monitors with 0 ms press latency.
+/// - Supports hold-to-talk, double-tap hands-free lock, and `Esc` cancel while recording.
 @MainActor
 public final class GlobalShortcutMonitor {
     public enum TriggerEvent: Sendable {
@@ -14,282 +18,280 @@ public final class GlobalShortcutMonitor {
         case cancelled
     }
 
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
-
     public var shortcut: TriggerShortcut = .optionSpace
     public var doubleTapLockEnabled: Bool = true
     public var onEvent: ((TriggerEvent) -> Void)?
 
-    private var isModifierDown = false
-    private var isOptionSpaceComboActive = false
+    private let hotKeyID = EventHotKeyID(signature: 0x574C4F4D, id: 1) // 'WLOM'
+    private var hotKeyRef: EventHotKeyRef?
+    private var hotKeyHandler: EventHandlerRef?
+
+    private var localFlagsMonitor: Any?
+    private var globalFlagsMonitor: Any?
+    private var localKeyMonitor: Any?
+    private var globalKeyMonitor: Any?
+
+    private var isKeyDown = false
+    private var isHoldActive = false
+    private var isLockedActive = false
     private var pressStartTime: TimeInterval = 0
     private var lastTapUpTime: TimeInterval = 0
     private var chordInterrupted = false
-    private var isHoldActive = false
-    private var isLockedActive = false
-    private var holdTimerTask: Task<Void, Never>?
 
-    private let holdThreshold: TimeInterval = 0.20
-    private let doubleTapWindow: TimeInterval = 0.34
+    private let doubleTapWindow: TimeInterval = 0.32
+    private let tapMaxDuration: TimeInterval = 0.22
 
     public init() {}
 
-    public var isActive: Bool { eventTap != nil }
+    isolated deinit {
+        stop()
+        if let hotKeyHandler {
+            RemoveEventHandler(hotKeyHandler)
+        }
+    }
+
+    public var isActive: Bool {
+        hotKeyRef != nil || localFlagsMonitor != nil
+    }
 
     @discardableResult
     public func start() -> Bool {
         stop()
 
-        let mask =
-            (1 << CGEventType.flagsChanged.rawValue) |
-            (1 << CGEventType.keyDown.rawValue) |
-            (1 << CGEventType.keyUp.rawValue)
+        installEscapeMonitors()
 
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: CGEventMask(mask),
-            callback: { _, type, event, userInfo in
-                guard let userInfo else { return Unmanaged.passUnretained(event) }
-                let monitor = Unmanaged<GlobalShortcutMonitor>.fromOpaque(userInfo).takeUnretainedValue()
-
-                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                    if let tap = monitor.eventTap {
-                        CGEvent.tapEnable(tap: tap, enable: true)
-                    }
-                    return Unmanaged.passUnretained(event)
-                }
-
-                let shouldSwallow = MainActor.assumeIsolated {
-                    monitor.processCGEvent(type: type, event: event)
-                }
-                return shouldSwallow ? nil : Unmanaged.passUnretained(event)
-            },
-            userInfo: refcon
-        ) else {
-            return false
+        switch shortcut {
+        case .optionSpace:
+            return registerCarbonOptionSpace()
+        case .rightOption, .fnGlobe, .rightCommand, .rightControl:
+            return installModifierMonitors()
         }
-
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-
-        self.eventTap = tap
-        self.runLoopSource = source
-        return true
     }
 
     public func stop() {
-        holdTimerTask?.cancel()
-        holdTimerTask = nil
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
+        if let hotKeyRef {
+            UnregisterEventHotKey(hotKeyRef)
+            self.hotKeyRef = nil
         }
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-        eventTap = nil
-        runLoopSource = nil
+        if let m = localFlagsMonitor { NSEvent.removeMonitor(m); localFlagsMonitor = nil }
+        if let m = globalFlagsMonitor { NSEvent.removeMonitor(m); globalFlagsMonitor = nil }
+        if let m = localKeyMonitor { NSEvent.removeMonitor(m); localKeyMonitor = nil }
+        if let m = globalKeyMonitor { NSEvent.removeMonitor(m); globalKeyMonitor = nil }
         resetInternalState()
     }
 
     public func resetInternalState() {
-        holdTimerTask?.cancel()
-        holdTimerTask = nil
-        isModifierDown = false
-        isOptionSpaceComboActive = false
-        chordInterrupted = false
+        isKeyDown = false
         isHoldActive = false
         isLockedActive = false
+        chordInterrupted = false
     }
 
-    /// Returns `true` if the event should be swallowed (e.g. `⌥ Space` or `Esc` while dictating).
-    private func processCGEvent(type: CGEventType, event: CGEvent) -> Bool {
-        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-        let flags = event.flags
-        let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+    // MARK: - Carbon HotKey (`⌥ Space` works without Accessibility or Input Monitoring)
 
-        // Universal Escape to cancel while recording
-        if type == .keyDown, keyCode == Int64(kVK_Escape), (isHoldActive || isLockedActive) {
+    private func registerCarbonOptionSpace() -> Bool {
+        if hotKeyHandler == nil {
+            var specs = [
+                EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+                EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))
+            ]
+            let refcon = Unmanaged.passUnretained(self).toOpaque()
+            let status = InstallEventHandler(
+                GetApplicationEventTarget(),
+                { _, event, userData in
+                    guard let event, let userData else { return OSStatus(eventNotHandledErr) }
+                    return MainActor.assumeIsolated {
+                        Unmanaged<GlobalShortcutMonitor>.fromOpaque(userData).takeUnretainedValue().handleCarbonEvent(event)
+                    }
+                },
+                specs.count,
+                &specs,
+                refcon,
+                &hotKeyHandler
+            )
+            guard status == noErr else { return false }
+        }
+
+        var ref: EventHotKeyRef?
+        let status = RegisterEventHotKey(
+            UInt32(kVK_Space),
+            UInt32(optionKey),
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &ref
+        )
+        guard status == noErr, let ref else { return false }
+        self.hotKeyRef = ref
+        return true
+    }
+
+    private func handleCarbonEvent(_ event: EventRef) -> OSStatus {
+        var received = EventHotKeyID()
+        let status = GetEventParameter(
+            event,
+            EventParamName(kEventParamDirectObject),
+            EventParamType(typeEventHotKeyID),
+            nil,
+            MemoryLayout<EventHotKeyID>.size,
+            nil,
+            &received
+        )
+        guard status == noErr,
+              received.signature == hotKeyID.signature,
+              received.id == hotKeyID.id else {
+            return OSStatus(eventNotHandledErr)
+        }
+
+        if GetEventKind(event) == UInt32(kEventHotKeyPressed) {
+            handleTriggerPressed()
+        } else {
+            handleTriggerReleased()
+        }
+        return noErr
+    }
+
+    // MARK: - Single-Modifier Monitors (`Fn`, `Right ⌥`, `Right ⌘`, `Right ⌃`) with 0 ms press latency
+
+    private func installModifierMonitors() -> Bool {
+        localFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            MainActor.assumeIsolated { self?.handleModifierEvent(event) }
+            return event
+        }
+        globalFlagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            MainActor.assumeIsolated { self?.handleModifierEvent(event) }
+        }
+        return localFlagsMonitor != nil
+    }
+
+    private func handleModifierEvent(_ event: NSEvent) {
+        let targetKey = expectedKeyCode(for: shortcut)
+        guard Int(event.keyCode) == targetKey,
+              let mask = Self.deviceModifierMasks[targetKey] else { return }
+
+        let pressed = (event.modifierFlags.rawValue & UInt(mask)) != 0
+        guard pressed != isKeyDown else { return }
+
+        if pressed {
+            // Only trigger if this modifier is pressed cleanly without another conflicting modifier
+            let activeMods = event.modifierFlags.intersection([.control, .option, .shift, .command, .function])
+            let expectedMod = expectedModifierFlag(for: shortcut)
+            guard activeMods == expectedMod else { return }
+            chordInterrupted = false
+            handleTriggerPressed()
+        } else {
+            handleTriggerReleased()
+        }
+    }
+
+    // MARK: - Escape & Chord Interruption Monitors
+
+    private func installEscapeMonitors() {
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let swallowed = MainActor.assumeIsolated { self?.handleKeyDown(event) ?? false }
+            return swallowed ? nil : event
+        }
+        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            MainActor.assumeIsolated { _ = self?.handleKeyDown(event) }
+        }
+    }
+
+    private func handleKeyDown(_ event: NSEvent) -> Bool {
+        if Int(event.keyCode) == kVK_Escape, (isHoldActive || isLockedActive) {
             resetInternalState()
             onEvent?(.cancelled)
             return true
         }
-
-        switch shortcut {
-        case .optionSpace:
-            return handleOptionSpace(type: type, keyCode: keyCode, flags: flags, isAutoRepeat: isAutoRepeat)
-        case .rightOption, .fnGlobe, .rightCommand, .rightControl:
-            return handleSingleModifier(type: type, keyCode: keyCode, flags: flags)
-        }
-    }
-
-    private func handleOptionSpace(
-        type: CGEventType,
-        keyCode: Int64,
-        flags: CGEventFlags,
-        isAutoRepeat: Bool
-    ) -> Bool {
-        let optionHeld = flags.contains(.maskAlternate)
-            && !flags.contains(.maskCommand)
-            && !flags.contains(.maskControl)
-
-        if type == .keyDown, keyCode == Int64(kVK_Space), optionHeld {
-            if isAutoRepeat { return true }
-            let now = ProcessInfo.processInfo.systemUptime
-
-            if isLockedActive {
-                isLockedActive = false
-                isOptionSpaceComboActive = false
-                lastTapUpTime = 0
-                onEvent?(.lockToggledOff)
-                return true
-            }
-
-            isOptionSpaceComboActive = true
-            pressStartTime = now
-
-            if doubleTapLockEnabled, (now - lastTapUpTime) <= doubleTapWindow {
-                lastTapUpTime = 0
-                isLockedActive = true
-                isHoldActive = false
-                onEvent?(.lockToggledOn)
-                return true
-            }
-
-            isHoldActive = true
-            onEvent?(.holdBegan)
-            return true
-        }
-
-        if type == .keyUp, keyCode == Int64(kVK_Space), isOptionSpaceComboActive {
-            let now = ProcessInfo.processInfo.systemUptime
-            isOptionSpaceComboActive = false
-            let heldDuration = now - pressStartTime
-
-            if isLockedActive {
-                return true
-            }
-
+        // If user holds a modifier and presses another letter (e.g. Right ⌘ + C), treat as shortcut chord, not dictation
+        if shortcut != .optionSpace, isKeyDown, Int(event.keyCode) != expectedKeyCode(for: shortcut) {
+            chordInterrupted = true
             if isHoldActive {
                 isHoldActive = false
-                if doubleTapLockEnabled && heldDuration < 0.18 {
-                    // Quick tap: cancel hold and arm double-tap window
-                    lastTapUpTime = now
-                    onEvent?(.cancelled)
-                } else {
-                    lastTapUpTime = 0
-                    onEvent?(.holdEnded)
-                }
-                return true
+                onEvent?(.cancelled)
             }
         }
-
-        // If Option itself is released while Space was held, finish cleanly
-        if type == .flagsChanged, !flags.contains(.maskAlternate), isOptionSpaceComboActive, isHoldActive {
-            isOptionSpaceComboActive = false
-            isHoldActive = false
-            onEvent?(.holdEnded)
-        }
-
         return false
     }
 
-    private func handleSingleModifier(
-        type: CGEventType,
-        keyCode: Int64,
-        flags: CGEventFlags
-    ) -> Bool {
-        let targetKeyCode = expectedKeyCode(for: shortcut)
+    // MARK: - Unified Press/Release State Machine (0 ms start latency!)
 
-        if type == .keyDown {
-            if isModifierDown && keyCode != targetKeyCode {
-                chordInterrupted = true
-                holdTimerTask?.cancel()
-                holdTimerTask = nil
-                if isHoldActive {
-                    isHoldActive = false
-                    onEvent?(.cancelled)
-                }
-            }
-            return false
+    private func handleTriggerPressed() {
+        let now = ProcessInfo.processInfo.systemUptime
+        isKeyDown = true
+        pressStartTime = now
+
+        if isLockedActive {
+            isLockedActive = false
+            lastTapUpTime = 0
+            onEvent?(.lockToggledOff)
+            return
         }
 
-        guard type == .flagsChanged, keyCode == targetKeyCode else { return false }
+        if doubleTapLockEnabled, (now - lastTapUpTime) <= doubleTapWindow {
+            lastTapUpTime = 0
+            isLockedActive = true
+            isHoldActive = false
+            onEvent?(.lockToggledOn)
+            return
+        }
 
+        // Start listening IMMEDIATELY at 0 ms so zero opening syllables are clipped
+        isHoldActive = true
+        onEvent?(.holdBegan)
+    }
+
+    private func handleTriggerReleased() {
         let now = ProcessInfo.processInfo.systemUptime
-        let pressed = isFlagActive(flags: flags, for: shortcut)
+        isKeyDown = false
+        let held = now - pressStartTime
 
-        if pressed && !isModifierDown {
-            isModifierDown = true
-            pressStartTime = now
-            chordInterrupted = false
+        if isLockedActive {
+            return
+        }
 
-            if isLockedActive {
-                isLockedActive = false
+        if isHoldActive {
+            isHoldActive = false
+            if chordInterrupted {
                 lastTapUpTime = 0
-                onEvent?(.lockToggledOff)
-                return false
+                return
             }
-
-            let delayMs = Int(holdThreshold * 1000)
-            holdTimerTask?.cancel()
-            holdTimerTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(delayMs))
-                guard let self, !Task.isCancelled, self.isModifierDown, !self.chordInterrupted, !self.isLockedActive else {
-                    return
-                }
-                self.isHoldActive = true
-                self.onEvent?(.holdBegan)
-            }
-        } else if !pressed && isModifierDown {
-            isModifierDown = false
-            holdTimerTask?.cancel()
-            holdTimerTask = nil
-            let held = now - pressStartTime
-
-            if isHoldActive {
-                isHoldActive = false
-                lastTapUpTime = 0
-                onEvent?(.holdEnded)
-                return false
-            }
-
-            if !chordInterrupted, held < holdThreshold, doubleTapLockEnabled {
-                if (now - lastTapUpTime) <= doubleTapWindow {
-                    lastTapUpTime = 0
-                    isLockedActive = true
-                    onEvent?(.lockToggledOn)
-                } else {
-                    lastTapUpTime = now
-                }
+            if doubleTapLockEnabled && held < tapMaxDuration {
+                // Quick tap: arm double-tap lock window and abort the accidental micro-tap quietly
+                lastTapUpTime = now
+                onEvent?(.cancelled)
             } else {
                 lastTapUpTime = 0
+                onEvent?(.holdEnded)
             }
         }
-
-        return false
     }
 
-    private func expectedKeyCode(for shortcut: TriggerShortcut) -> Int64 {
+    private func expectedKeyCode(for shortcut: TriggerShortcut) -> Int {
         switch shortcut {
-        case .rightOption: 0x3D
-        case .fnGlobe: 0x3F
-        case .rightCommand: 0x36
-        case .rightControl: 0x3E
-        case .optionSpace: 0x31
+        case .rightOption: kVK_RightOption
+        case .fnGlobe: kVK_Function
+        case .rightCommand: kVK_RightCommand
+        case .rightControl: kVK_RightControl
+        case .optionSpace: kVK_Space
         }
     }
 
-    private func isFlagActive(flags: CGEventFlags, for shortcut: TriggerShortcut) -> Bool {
+    private func expectedModifierFlag(for shortcut: TriggerShortcut) -> NSEvent.ModifierFlags {
         switch shortcut {
-        case .rightOption, .optionSpace: flags.contains(.maskAlternate)
-        case .fnGlobe: flags.contains(.maskSecondaryFn)
-        case .rightCommand: flags.contains(.maskCommand)
-        case .rightControl: flags.contains(.maskControl)
+        case .rightOption, .optionSpace: .option
+        case .fnGlobe: .function
+        case .rightCommand: .command
+        case .rightControl: .control
         }
     }
+
+    private static let deviceModifierMasks: [Int: Int32] = [
+        kVK_Control: NX_DEVICELCTLKEYMASK,
+        kVK_RightControl: NX_DEVICERCTLKEYMASK,
+        kVK_Option: NX_DEVICELALTKEYMASK,
+        kVK_RightOption: NX_DEVICERALTKEYMASK,
+        kVK_Command: NX_DEVICELCMDKEYMASK,
+        kVK_RightCommand: NX_DEVICERCMDKEYMASK,
+        kVK_Function: NX_SECONDARYFNMASK
+    ]
 }
