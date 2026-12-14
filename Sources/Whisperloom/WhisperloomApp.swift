@@ -34,6 +34,16 @@ struct WhisperloomApp: App {
                 selectedSection: $selectedSection
             )
             .preferredColorScheme(preferredScheme)
+            .onAppear {
+                coordinator.syncShortcutAndPermissions()
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                coordinator.permissions.refresh()
+                if !coordinator.shortcutTapRunning {
+                    coordinator.syncShortcutAndPermissions()
+                }
+            }
         }
         .defaultSize(width: 960, height: 640)
         .commands {
@@ -64,7 +74,13 @@ struct WhisperloomApp: App {
 final class WhisperloomAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            NSApp.activate()
+            for window in NSApp.windows where window.canBecomeMain {
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

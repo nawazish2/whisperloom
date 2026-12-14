@@ -93,6 +93,10 @@ struct HomeDashboardView: View {
                 } else if modelMissing {
                     Text("Download \(coordinator.store.preferences.selectedEngine.title) once, then dictate offline on the Neural Engine.")
                         .foregroundStyle(.secondary)
+                } else if let err = coordinator.shortcutStatusError {
+                    Text(err)
+                        .font(.callout)
+                        .foregroundStyle(.orange)
                 } else {
                     HStack(spacing: 5) {
                         Text("Hold")

@@ -28,6 +28,7 @@ public final class WhisperloomSessionCoordinator {
     public private(set) var activeContext: ActiveAppContext?
     public private(set) var activeStyleName: String = "Notes & Verbatim"
     public private(set) var shortcutTapRunning: Bool = false
+    public private(set) var shortcutStatusError: String?
 
     // Silicon telemetry, learning metrics, & model installation state
     public private(set) var footprintMB: Double = 0
@@ -66,6 +67,7 @@ public final class WhisperloomSessionCoordinator {
     private var hudDismissTask: Task<Void, Never>?
     private var elapsedTimerTask: Task<Void, Never>?
     private var permissionPollTask: Task<Void, Never>?
+    private var pendingCommitAfterWarmup: Bool = false
     private var recordingBeganUptime: TimeInterval = 0
 
     public init(
@@ -115,15 +117,8 @@ public final class WhisperloomSessionCoordinator {
         permissions.refresh()
         shortcutMonitor.shortcut = store.preferences.shortcut
         shortcutMonitor.doubleTapLockEnabled = store.preferences.doubleTapLock
-        if permissions.accessibilityGranted {
-            if !shortcutMonitor.isActive {
-                shortcutTapRunning = shortcutMonitor.start()
-            } else {
-                shortcutTapRunning = true
-            }
-        } else {
-            shortcutTapRunning = shortcutMonitor.start()
-        }
+        shortcutTapRunning = shortcutMonitor.start()
+        shortcutStatusError = shortcutMonitor.lastError
         Task { await refreshSiliconTelemetry() }
     }
 
@@ -500,6 +495,7 @@ public final class WhisperloomSessionCoordinator {
         self.cancelledAudioRecovery = nil
         self.spectrumBands = Array(repeating: 0.04, count: BarkSpectrumAnalyzer.bandCount)
         self.rmsEnergy = 0
+        self.pendingCommitAfterWarmup = false
 
         let chosenEngine = effectiveEngine()
         let commandReady = store.preferences.enableCommandMode && context.hasSelectionForCommandMode
@@ -557,6 +553,12 @@ public final class WhisperloomSessionCoordinator {
             recordingBeganUptime = ProcessInfo.processInfo.systemUptime
             recordingElapsedSeconds = 0
             phase = .listening(locked: locked, isCommandMode: commandReady)
+
+            if pendingCommitAfterWarmup {
+                pendingCommitAfterWarmup = false
+                await commitDictation()
+                return
+            }
 
             elapsedTimerTask?.cancel()
             elapsedTimerTask = Task { @MainActor [weak self] in
@@ -629,7 +631,12 @@ public final class WhisperloomSessionCoordinator {
     }
 
     private func commitDictation() async {
+        if case .warmingEngine = phase {
+            pendingCommitAfterWarmup = true
+            return
+        }
         guard case .listening = phase else { return }
+        pendingCommitAfterWarmup = false
 
         elapsedTimerTask?.cancel()
         elapsedTimerTask = nil

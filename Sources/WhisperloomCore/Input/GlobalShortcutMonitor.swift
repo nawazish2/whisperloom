@@ -3,10 +3,12 @@ import ApplicationServices
 import Carbon
 import Foundation
 import IOKit.hidsystem
+import os
 
 /// Bulletproof global hotkey engine:
-/// - For `⌥ Space`, uses Carbon `RegisterEventHotKey` so it works immediately with ZERO Accessibility or Input Monitoring permissions.
-/// - For single-modifier triggers (`Fn`, `Right ⌥`, `Right ⌘`, `Right ⌃`), uses hardware device-mask `NSEvent` monitors with 0 ms press latency.
+/// - For `⌥ Space`: registers Carbon `RegisterEventHotKey` (zero permissions needed), AND automatically falls back
+///   to `NSEvent` local/global monitors if Carbon is blocked by another app or called before the Carbon event loop is ready.
+/// - For single-modifier triggers (`Fn`, `Right ⌥`, `Right ⌘`, `Right ⌃`): uses hardware device-mask `NSEvent` monitors with 0 ms press latency.
 /// - Supports hold-to-talk, double-tap hands-free lock, and `Esc` cancel while recording.
 @MainActor
 public final class GlobalShortcutMonitor {
@@ -18,9 +20,12 @@ public final class GlobalShortcutMonitor {
         case cancelled
     }
 
+    private let logger = Logger(subsystem: "com.whisperloom.dictation", category: "Hotkey")
+
     public var shortcut: TriggerShortcut = .optionSpace
     public var doubleTapLockEnabled: Bool = true
     public var onEvent: ((TriggerEvent) -> Void)?
+    public private(set) var lastError: String?
 
     private let hotKeyID = EventHotKeyID(signature: 0x574C4F4D, id: 1) // 'WLOM'
     private var hotKeyRef: EventHotKeyRef?
@@ -30,6 +35,11 @@ public final class GlobalShortcutMonitor {
     private var globalFlagsMonitor: Any?
     private var localKeyMonitor: Any?
     private var globalKeyMonitor: Any?
+    private var localKeyUpMonitor: Any?
+    private var globalKeyUpMonitor: Any?
+
+    private var registeredShortcut: TriggerShortcut?
+    private var isUsingCarbonForOptionSpace = false
 
     private var isKeyDown = false
     private var isHoldActive = false
@@ -39,7 +49,7 @@ public final class GlobalShortcutMonitor {
     private var chordInterrupted = false
 
     private let doubleTapWindow: TimeInterval = 0.32
-    private let tapMaxDuration: TimeInterval = 0.22
+    private let tapMaxDuration: TimeInterval = 0.16
 
     public init() {}
 
@@ -51,21 +61,42 @@ public final class GlobalShortcutMonitor {
     }
 
     public var isActive: Bool {
-        hotKeyRef != nil || localFlagsMonitor != nil
+        (hotKeyRef != nil || localFlagsMonitor != nil || localKeyMonitor != nil) && registeredShortcut == shortcut
     }
 
     @discardableResult
     public func start() -> Bool {
         stop()
+        lastError = nil
 
-        installEscapeMonitors()
+        installEscapeAndChordMonitors()
 
+        let ok: Bool
         switch shortcut {
         case .optionSpace:
-            return registerCarbonOptionSpace()
+            if registerCarbonOptionSpace() {
+                isUsingCarbonForOptionSpace = true
+                ok = true
+                logger.info("Registered Carbon hotkey for Option+Space")
+            } else {
+                // Automatic fallback: monitor Option+Space via NSEvent local/global monitors
+                isUsingCarbonForOptionSpace = false
+                ok = installFallbackOptionSpaceMonitors()
+                lastError = "Option+Space is claimed by another app (e.g. BetterWispr). Quit it or pick Fn / Right Option in Settings."
+                logger.warning("Carbon Option+Space registration failed; enabled NSEvent fallback")
+            }
         case .rightOption, .fnGlobe, .rightCommand, .rightControl:
-            return installModifierMonitors()
+            isUsingCarbonForOptionSpace = false
+            ok = installModifierMonitors()
+            if ok {
+                logger.info("Registered modifier monitor for \(self.shortcut.rawValue, privacy: .public)")
+            } else {
+                lastError = "Could not listen for \(shortcut.displayName). Allow Accessibility in System Settings."
+            }
         }
+
+        registeredShortcut = ok ? shortcut : nil
+        return ok
     }
 
     public func stop() {
@@ -77,6 +108,10 @@ public final class GlobalShortcutMonitor {
         if let m = globalFlagsMonitor { NSEvent.removeMonitor(m); globalFlagsMonitor = nil }
         if let m = localKeyMonitor { NSEvent.removeMonitor(m); localKeyMonitor = nil }
         if let m = globalKeyMonitor { NSEvent.removeMonitor(m); globalKeyMonitor = nil }
+        if let m = localKeyUpMonitor { NSEvent.removeMonitor(m); localKeyUpMonitor = nil }
+        if let m = globalKeyUpMonitor { NSEvent.removeMonitor(m); globalKeyUpMonitor = nil }
+        registeredShortcut = nil
+        isUsingCarbonForOptionSpace = false
         resetInternalState()
     }
 
@@ -90,6 +125,8 @@ public final class GlobalShortcutMonitor {
     // MARK: - Carbon HotKey (`⌥ Space` works without Accessibility or Input Monitoring)
 
     private func registerCarbonOptionSpace() -> Bool {
+        guard let target = GetApplicationEventTarget() else { return false }
+
         if hotKeyHandler == nil {
             var specs = [
                 EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
@@ -97,7 +134,7 @@ public final class GlobalShortcutMonitor {
             ]
             let refcon = Unmanaged.passUnretained(self).toOpaque()
             let status = InstallEventHandler(
-                GetApplicationEventTarget(),
+                target,
                 { _, event, userData in
                     guard let event, let userData else { return OSStatus(eventNotHandledErr) }
                     return MainActor.assumeIsolated {
@@ -117,11 +154,14 @@ public final class GlobalShortcutMonitor {
             UInt32(kVK_Space),
             UInt32(optionKey),
             hotKeyID,
-            GetApplicationEventTarget(),
+            target,
             0,
             &ref
         )
-        guard status == noErr, let ref else { return false }
+        guard status == noErr, let ref else {
+            logger.error("RegisterEventHotKey failed with OSStatus \(status)")
+            return false
+        }
         self.hotKeyRef = ref
         return true
     }
@@ -151,6 +191,36 @@ public final class GlobalShortcutMonitor {
         return noErr
     }
 
+    // MARK: - Fallback Option+Space via NSEvent (if another app holds Carbon registration)
+
+    private func installFallbackOptionSpaceMonitors() -> Bool {
+        localKeyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
+            let swallowed = MainActor.assumeIsolated { self?.handleFallbackOptionSpaceUp(event) ?? false }
+            return swallowed ? nil : event
+        }
+        globalKeyUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyUp) { [weak self] event in
+            MainActor.assumeIsolated { _ = self?.handleFallbackOptionSpaceUp(event) }
+        }
+        return localKeyUpMonitor != nil
+    }
+
+    private func handleFallbackOptionSpaceDown(_ event: NSEvent) -> Bool {
+        guard shortcut == .optionSpace, !isUsingCarbonForOptionSpace else { return false }
+        let mods = event.modifierFlags.intersection([.option, .command, .control])
+        guard Int(event.keyCode) == kVK_Space, mods == .option else { return false }
+        if event.isARepeat { return true }
+        handleTriggerPressed()
+        return true
+    }
+
+    private func handleFallbackOptionSpaceUp(_ event: NSEvent) -> Bool {
+        guard shortcut == .optionSpace, !isUsingCarbonForOptionSpace, Int(event.keyCode) == kVK_Space, isKeyDown else {
+            return false
+        }
+        handleTriggerReleased()
+        return true
+    }
+
     // MARK: - Single-Modifier Monitors (`Fn`, `Right ⌥`, `Right ⌘`, `Right ⌃`) with 0 ms press latency
 
     private func installModifierMonitors() -> Bool {
@@ -173,7 +243,6 @@ public final class GlobalShortcutMonitor {
         guard pressed != isKeyDown else { return }
 
         if pressed {
-            // Only trigger if this modifier is pressed cleanly without another conflicting modifier
             let activeMods = event.modifierFlags.intersection([.control, .option, .shift, .command, .function])
             let expectedMod = expectedModifierFlag(for: shortcut)
             guard activeMods == expectedMod else { return }
@@ -186,7 +255,7 @@ public final class GlobalShortcutMonitor {
 
     // MARK: - Escape & Chord Interruption Monitors
 
-    private func installEscapeMonitors() {
+    private func installEscapeAndChordMonitors() {
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let swallowed = MainActor.assumeIsolated { self?.handleKeyDown(event) ?? false }
             return swallowed ? nil : event
@@ -202,7 +271,9 @@ public final class GlobalShortcutMonitor {
             onEvent?(.cancelled)
             return true
         }
-        // If user holds a modifier and presses another letter (e.g. Right ⌘ + C), treat as shortcut chord, not dictation
+        if handleFallbackOptionSpaceDown(event) {
+            return true
+        }
         if shortcut != .optionSpace, isKeyDown, Int(event.keyCode) != expectedKeyCode(for: shortcut) {
             chordInterrupted = true
             if isHoldActive {
@@ -235,7 +306,6 @@ public final class GlobalShortcutMonitor {
             return
         }
 
-        // Start listening IMMEDIATELY at 0 ms so zero opening syllables are clipped
         isHoldActive = true
         onEvent?(.holdBegan)
     }
@@ -256,7 +326,6 @@ public final class GlobalShortcutMonitor {
                 return
             }
             if doubleTapLockEnabled && held < tapMaxDuration {
-                // Quick tap: arm double-tap lock window and abort the accidental micro-tap quietly
                 lastTapUpTime = now
                 onEvent?(.cancelled)
             } else {
