@@ -115,10 +115,12 @@ final class WhisperloomAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         )
         window.title = "Whisperloom"
         window.contentViewController = hostingController
+        window.setContentSize(NSSize(width: 960, height: 640))
         window.minSize = NSSize(width: 800, height: 540)
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.toolbarStyle = .unified
+        window.collectionBehavior = [.moveToActiveSpace]
         window.center()
 
         self.workspaceWindow = window
