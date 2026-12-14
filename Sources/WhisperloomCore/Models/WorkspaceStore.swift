@@ -6,11 +6,13 @@ public struct PreferencesPayload: Codable, Sendable {
     public var selectedEngine: EngineKind = .appleDictationANE
     public var memoryPolicy: MemoryPolicy = .zeroIdle
     public var hudStyle: HUDSurfaceStyle = .notchFusion
+    public var appearanceTheme: AppearanceTheme = .system
     public var shortcut: TriggerShortcut = .optionSpace
     public var doubleTapLock: Bool = true
     public var enableGuardedAIRewrite: Bool = true
     public var enableCommandMode: Bool = true
     public var enableAcousticFoley: Bool = true
+    public var useAcousticPhraseBooster: Bool = true
     public var preserveClipboard: Bool = true
     public var preferDirectAXInsert: Bool = true
     public var enableWhisperAutoGain: Bool = true
@@ -23,6 +25,31 @@ public struct PreferencesPayload: Codable, Sendable {
     public var hasCompletedOnboarding: Bool = false
 
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        selectedEngine = try c.decodeIfPresent(EngineKind.self, forKey: .selectedEngine) ?? .appleDictationANE
+        memoryPolicy = try c.decodeIfPresent(MemoryPolicy.self, forKey: .memoryPolicy) ?? .zeroIdle
+        hudStyle = try c.decodeIfPresent(HUDSurfaceStyle.self, forKey: .hudStyle) ?? .notchFusion
+        appearanceTheme = try c.decodeIfPresent(AppearanceTheme.self, forKey: .appearanceTheme) ?? .system
+        shortcut = try c.decodeIfPresent(TriggerShortcut.self, forKey: .shortcut) ?? .optionSpace
+        doubleTapLock = try c.decodeIfPresent(Bool.self, forKey: .doubleTapLock) ?? true
+        enableGuardedAIRewrite = try c.decodeIfPresent(Bool.self, forKey: .enableGuardedAIRewrite) ?? true
+        enableCommandMode = try c.decodeIfPresent(Bool.self, forKey: .enableCommandMode) ?? true
+        enableAcousticFoley = try c.decodeIfPresent(Bool.self, forKey: .enableAcousticFoley) ?? true
+        useAcousticPhraseBooster = try c.decodeIfPresent(Bool.self, forKey: .useAcousticPhraseBooster) ?? true
+        preserveClipboard = try c.decodeIfPresent(Bool.self, forKey: .preserveClipboard) ?? true
+        preferDirectAXInsert = try c.decodeIfPresent(Bool.self, forKey: .preferDirectAXInsert) ?? true
+        enableWhisperAutoGain = try c.decodeIfPresent(Bool.self, forKey: .enableWhisperAutoGain) ?? true
+        enableLiveProgressiveANE = try c.decodeIfPresent(Bool.self, forKey: .enableLiveProgressiveANE) ?? true
+        enableImplicitAXLearning = try c.decodeIfPresent(Bool.self, forKey: .enableImplicitAXLearning) ?? true
+        muteSystemAudioWhileDictating = try c.decodeIfPresent(Bool.self, forKey: .muteSystemAudioWhileDictating) ?? false
+        keepHistory = try c.decodeIfPresent(Bool.self, forKey: .keepHistory) ?? true
+        localeIdentifier = try c.decodeIfPresent(String.self, forKey: .localeIdentifier) ?? "en_US"
+        blockedBundleIDs = try c.decodeIfPresent([String].self, forKey: .blockedBundleIDs)
+            ?? Array(ImplicitLearningObserver.defaultBlockedBundleIDs).sorted()
+        hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
+    }
 }
 
 /// Persistent local store for Whisperloom preferences, custom vocabulary, app writing styles,

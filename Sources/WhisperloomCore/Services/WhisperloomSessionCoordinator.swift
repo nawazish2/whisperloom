@@ -21,6 +21,7 @@ public final class WhisperloomSessionCoordinator {
     public private(set) var spectrumBands: [Float] = Array(repeating: 0.04, count: BarkSpectrumAnalyzer.bandCount)
     public private(set) var rmsEnergy: Float = 0
     public private(set) var streamingPreview: String = ""
+    public private(set) var liveTranscript: LiveTranscriptParts = LiveTranscriptParts()
     public private(set) var recordingElapsedSeconds: TimeInterval = 0
     public private(set) var activeContext: ActiveAppContext?
     public private(set) var activeStyleName: String = "Notes & Verbatim"
@@ -53,6 +54,8 @@ public final class WhisperloomSessionCoordinator {
 
     private var systemSpeechRunner: AppleSystemSpeechRunner?
     private var progressiveReuseContext: BatchWindowReuseContext?
+    private var wordAgreement = StreamingWordAgreement()
+    private var cancelledAudioRecovery: (samples: ContiguousArray<Float>, duration: TimeInterval, context: ActiveAppContext)?
     private var progressivePreviewTask: Task<Void, Never>?
     private var idleEvictionTask: Task<Void, Never>?
     private var hudDismissTask: Task<Void, Never>?
@@ -77,9 +80,13 @@ public final class WhisperloomSessionCoordinator {
         learningDB?.pruneStaleCandidates()
         refreshLearningMetrics()
 
-        // Auto-select Parakeet TDT v3 if already installed on disk
-        if ane.isModelInstalled(.parakeetV3ANE), store.preferences.selectedEngine == .appleDictationANE, !store.preferences.hasCompletedOnboarding {
-            store.preferences.selectedEngine = .parakeetV3ANE
+        // Auto-select highest-accuracy installed Parakeet model on first run
+        if store.preferences.selectedEngine == .appleDictationANE, !store.preferences.hasCompletedOnboarding {
+            if ane.isModelInstalled(.parakeetUltraANE) {
+                store.preferences.selectedEngine = .parakeetUltraANE
+            } else if ane.isModelInstalled(.parakeetV3ANE) {
+                store.preferences.selectedEngine = .parakeetV3ANE
+            }
         }
 
         wireShortcutMonitor()
@@ -168,7 +175,7 @@ public final class WhisperloomSessionCoordinator {
 
     public func toggleDictationFromUI() {
         switch phase {
-        case .idle, .tooQuiet, .committed, .permissionRevoked, .error:
+        case .idle, .tooQuiet, .cancelled, .unpasted, .committed, .permissionRevoked, .error:
             Task { await beginDictation(locked: true) }
         case .listening:
             Task { await commitDictation() }
@@ -179,6 +186,42 @@ public final class WhisperloomSessionCoordinator {
 
     public func cancelActiveDictation() {
         Task { await abortDictation(playSound: true) }
+    }
+
+    public func dismissHUDCard() {
+        hudDismissTask?.cancel()
+        hudDismissTask = nil
+        cancelledAudioRecovery = nil
+        if !phase.isRecordingOrBusy {
+            phase = .idle
+            onHUDChange?(false, nil)
+        }
+    }
+
+    public func copyUnpastedText(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        dismissHUDCard()
+    }
+
+    /// Recovers and transcribes a dictation cancelled within the 5-second undo window.
+    public func undoCancelledDictation() {
+        guard let recovery = cancelledAudioRecovery else {
+            dismissHUDCard()
+            return
+        }
+        cancelledAudioRecovery = nil
+        hudDismissTask?.cancel()
+        hudDismissTask = nil
+        Task {
+            await transcribeAndDeliver(
+                samples16k: recovery.samples,
+                durationSec: recovery.duration,
+                context: recovery.context,
+                reuse: nil,
+                runner: nil
+            )
+        }
     }
 
     /// Re-runs an archived vault recording through the currently selected ANE engine and active style!
@@ -394,6 +437,9 @@ public final class WhisperloomSessionCoordinator {
         self.activeContext = context
         self.activeStyleName = style.name
         self.streamingPreview = ""
+        self.liveTranscript = LiveTranscriptParts()
+        self.wordAgreement.reset()
+        self.cancelledAudioRecovery = nil
         self.spectrumBands = Array(repeating: 0.04, count: BarkSpectrumAnalyzer.bandCount)
         self.rmsEnergy = 0
 
@@ -419,6 +465,7 @@ public final class WhisperloomSessionCoordinator {
                 ) { [weak self] partial in
                     Task { @MainActor [weak self] in
                         self?.streamingPreview = partial
+                        self?.liveTranscript = LiveTranscriptParts(confirmed: "", hypothesis: partial)
                     }
                 }
                 self.systemSpeechRunner = runner
@@ -480,10 +527,9 @@ public final class WhisperloomSessionCoordinator {
 
                 progressivePreviewTask = Task { @MainActor [weak self] in
                     while !Task.isCancelled {
-                        try? await Task.sleep(for: .milliseconds(1150))
+                        try? await Task.sleep(for: .milliseconds(950))
                         guard let self, !Task.isCancelled, case .listening = self.phase else { break }
                         let snap = captureRef.snapshotSamples16k()
-                        // Start pre-decoding once at least 1.0s of audio is buffered
                         guard snap.count >= 16_000 else { continue }
                         if let res = try? await aneRef.transcribeParakeet(
                             samples16k: snap,
@@ -491,11 +537,24 @@ public final class WhisperloomSessionCoordinator {
                             hotwords: hotwordsSnapshot,
                             reuseContext: reuse,
                             applyWhisperAGC: false,
+                            useAcousticBooster: false,
                             isLivePreview: true
                         ), !Task.isCancelled, case .listening = self.phase {
-                            let cleanPreview = intelRef.deterministicStage(raw: res.rawText, vocabulary: vocabSnapshot)
-                            if !cleanPreview.isEmpty {
-                                self.streamingPreview = cleanPreview
+                            if !res.timedWords.isEmpty {
+                                let parts = self.wordAgreement.ingest(res.timedWords, passConfidence: res.averageConfidence)
+                                let cleanConfirmed = parts.confirmed.isEmpty ? "" : intelRef.deterministicStage(raw: parts.confirmed, vocabulary: vocabSnapshot)
+                                let cleanHyp = parts.hypothesis.isEmpty ? "" : intelRef.deterministicStage(raw: parts.hypothesis, vocabulary: vocabSnapshot)
+                                let merged = LiveTranscriptParts(confirmed: cleanConfirmed, hypothesis: cleanHyp)
+                                if !merged.isEmpty {
+                                    self.liveTranscript = merged
+                                    self.streamingPreview = merged.combined
+                                }
+                            } else {
+                                let cleanPreview = intelRef.deterministicStage(raw: res.rawText, vocabulary: vocabSnapshot)
+                                if !cleanPreview.isEmpty {
+                                    self.liveTranscript = LiveTranscriptParts(confirmed: "", hypothesis: cleanPreview)
+                                    self.streamingPreview = cleanPreview
+                                }
                             }
                         }
                     }
@@ -512,7 +571,6 @@ public final class WhisperloomSessionCoordinator {
     private func commitDictation() async {
         guard case .listening = phase else { return }
 
-        phase = .transcribing
         elapsedTimerTask?.cancel()
         elapsedTimerTask = nil
         progressivePreviewTask?.cancel()
@@ -528,12 +586,33 @@ public final class WhisperloomSessionCoordinator {
             AcousticFoleyEngine.shared.playCommit()
         }
 
+        let context = activeContext ?? ActiveAppContext(appName: "macOS", bundleID: "")
+        let runner = systemSpeechRunner
+        systemSpeechRunner = nil
+
+        await transcribeAndDeliver(
+            samples16k: samples16k,
+            durationSec: durationSec,
+            context: context,
+            reuse: reuse,
+            runner: runner
+        )
+    }
+
+    private func transcribeAndDeliver(
+        samples16k: ContiguousArray<Float>,
+        durationSec: TimeInterval,
+        context: ActiveAppContext,
+        reuse: BatchWindowReuseContext?,
+        runner: AppleSystemSpeechRunner?
+    ) async {
+        phase = .transcribing
+        onHUDChange?(true, context)
+
         let recordID = UUID()
         let chosenEngine = effectiveEngine()
-        let context = activeContext ?? ActiveAppContext(appName: "macOS", bundleID: "")
         let style = store.resolveStyle(for: context.bundleID)
 
-        // Archive to 7-day AudioVault asynchronously so zero speech is ever lost
         let vaultTask: Task<String?, Never>? = store.preferences.keepHistory
             ? Task { await AudioVault.shared.archive(id: recordID, samples16k: samples16k) }
             : nil
@@ -555,16 +634,25 @@ public final class WhisperloomSessionCoordinator {
                     hotwords: hotwords,
                     reuseContext: reuse,
                     applyWhisperAGC: store.preferences.enableWhisperAutoGain,
+                    useAcousticBooster: store.preferences.useAcousticPhraseBooster,
                     isLivePreview: false
                 )
                 rawText = res.rawText
                 asrMs = res.latencyMs
                 rtfx = res.rtfx
                 lowConfidenceWords = res.lowConfidenceWords
-            } else if let runner = systemSpeechRunner {
+            } else if let runner {
                 let t0 = ProcessInfo.processInfo.systemUptime
-                systemSpeechRunner = nil
                 rawText = try await runner.finish()
+                asrMs = max(1, Int((ProcessInfo.processInfo.systemUptime - t0) * 1000))
+                rtfx = durationSec / max(Double(asrMs) / 1000.0, 0.001)
+                lowConfidenceWords = []
+            } else if !samples16k.isEmpty {
+                let t0 = ProcessInfo.processInfo.systemUptime
+                rawText = try await AppleSystemSpeechRunner.transcribeSamples16k(
+                    samples16k,
+                    locale: Locale(identifier: store.preferences.localeIdentifier)
+                )
                 asrMs = max(1, Int((ProcessInfo.processInfo.systemUptime - t0) * 1000))
                 rtfx = durationSec / max(Double(asrMs) / 1000.0, 0.001)
                 lowConfidenceWords = []
@@ -579,6 +667,7 @@ public final class WhisperloomSessionCoordinator {
                 addDictionaryTerm(heard: dictTerm.lowercased(), intended: dictTerm, category: .learned, appBundleID: context.bundleID)
                 phase = .committed(preview: "Added \"\(dictTerm)\" to dictionary", wpm: 0, lowConfidenceWords: [])
                 streamingPreview = ""
+                liveTranscript = LiveTranscriptParts()
                 scheduleHUDDismiss(afterMs: 1400)
                 await refreshSiliconTelemetry()
                 scheduleMemoryGovernorEviction()
@@ -598,9 +687,15 @@ public final class WhisperloomSessionCoordinator {
             let vaultFile = await vaultTask?.value
 
             if !processed.textToInsert.isEmpty {
+                var deliveredViaPaste = true
                 if isSandboxFocused && context.bundleID == Bundle.main.bundleIdentifier {
                     let joiner = sandboxText.isEmpty || sandboxText.hasSuffix(" ") || sandboxText.hasSuffix("\n") ? "" : " "
                     sandboxText += joiner + processed.displayText
+                } else if !permissions.accessibilityGranted {
+                    // Never fail silently: copy to clipboard and show Unpasted recovery card!
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(processed.displayText, forType: .string)
+                    deliveredViaPaste = false
                 } else {
                     await pasteEngine.paste(
                         text: processed.textToInsert,
@@ -633,7 +728,8 @@ public final class WhisperloomSessionCoordinator {
                 learningDB?.logDictationMetrics(wordsDictated: words, correctionsCount: 0, bundleID: context.bundleID)
                 refreshLearningMetrics()
 
-                if store.preferences.enableImplicitAXLearning,
+                if deliveredViaPaste,
+                   store.preferences.enableImplicitAXLearning,
                    !processed.wasCommandMode,
                    context.bundleID != Bundle.main.bundleIdentifier {
                     let blocked = Set(store.preferences.blockedBundleIDs)
@@ -662,16 +758,24 @@ public final class WhisperloomSessionCoordinator {
                     }
                 }
 
-                phase = .committed(
-                    preview: processed.displayText,
-                    wpm: record.wordsPerMinute,
-                    lowConfidenceWords: lowConfidenceWords
-                )
                 streamingPreview = ""
-                scheduleHUDDismiss(afterMs: lowConfidenceWords.isEmpty ? 950 : 3200)
+                liveTranscript = LiveTranscriptParts()
+
+                if deliveredViaPaste {
+                    phase = .committed(
+                        preview: processed.displayText,
+                        wpm: record.wordsPerMinute,
+                        lowConfidenceWords: lowConfidenceWords
+                    )
+                    scheduleHUDDismiss(afterMs: lowConfidenceWords.isEmpty ? 950 : 3200)
+                } else {
+                    phase = .unpasted(text: processed.displayText)
+                    scheduleHUDDismiss(afterMs: 5500)
+                }
             } else {
                 phase = .tooQuiet
                 streamingPreview = ""
+                liveTranscript = LiveTranscriptParts()
                 scheduleHUDDismiss(afterMs: 1800)
             }
 
@@ -711,8 +815,9 @@ public final class WhisperloomSessionCoordinator {
         progressiveReuseContext = nil
         hudDismissTask?.cancel()
         hudDismissTask = nil
+        let elapsed = max(0.1, ProcessInfo.processInfo.systemUptime - recordingBeganUptime)
         recordingElapsedSeconds = 0
-        audioCapture.stop(releaseCapacity: store.preferences.memoryPolicy == .zeroIdle)
+        let capturedSamples = audioCapture.stop(releaseCapacity: store.preferences.memoryPolicy == .zeroIdle)
         audioDucker.restoreIfMuted()
         if let runner = systemSpeechRunner {
             systemSpeechRunner = nil
@@ -721,11 +826,24 @@ public final class WhisperloomSessionCoordinator {
         if playSound, store.preferences.enableAcousticFoley {
             AcousticFoleyEngine.shared.playCancel()
         }
-        phase = .idle
         streamingPreview = ""
+        liveTranscript = LiveTranscriptParts()
         rmsEnergy = 0
-        onHUDChange?(false, nil)
         shortcutMonitor.resetInternalState()
+
+        // 5-second Cancel Undo safety net if >= 0.6s of voice was recorded
+        if capturedSamples.count >= 9_600 {
+            let ctx = activeContext ?? ActiveAppContext(appName: "macOS", bundleID: "")
+            cancelledAudioRecovery = (capturedSamples, elapsed, ctx)
+            phase = .cancelled(canUndo: true)
+            onHUDChange?(true, ctx)
+            scheduleHUDDismiss(afterMs: 5000)
+        } else {
+            cancelledAudioRecovery = nil
+            phase = .idle
+            onHUDChange?(false, nil)
+        }
+
         await refreshSiliconTelemetry()
         scheduleMemoryGovernorEviction()
     }
@@ -750,6 +868,7 @@ public final class WhisperloomSessionCoordinator {
             try? await Task.sleep(for: .milliseconds(afterMs))
             guard let self, !Task.isCancelled else { return }
             if !self.phase.isRecordingOrBusy {
+                self.cancelledAudioRecovery = nil
                 self.phase = .idle
                 self.onHUDChange?(false, nil)
             }

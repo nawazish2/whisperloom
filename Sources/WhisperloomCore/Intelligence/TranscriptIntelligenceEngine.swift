@@ -159,8 +159,9 @@ public struct TranscriptIntelligenceEngine: Sendable {
             // 1. Purge ASR control tokens & silence artifacts (<unk>, <|nospeech|>, [BLANK_AUDIO], etc.)
             text = Self.apply(Self.controlTokenRegex, to: text, template: " ")
 
-            // 2. Spoken editing commands ("scratch that" deletes previous sentence/clause; "new line" / "new paragraph")
-            text = Self.applySpokenCommands(text)
+            // 2. Deterministic spoken intelligence: fillers, self-repairs ("to Pune, sorry, no, to Delhi"),
+            // stutters, spoken numbers (incl. Indian lakh/crore & %), domains, emails, handles, punctuation, & "scratch that"
+            text = SpokenNormalizer.normalize(text, convertNumbers: true)
 
             // 3. Fix punctuation spacing collisions BEFORE vocabulary so sentence-ending periods ("macos.And") separate cleanly while domains/filenames ("github.com", "WhisperloomApp.swift") stay intact
             text = Self.apply(Self.spaceBeforePunctRegex, to: text, template: "$1")

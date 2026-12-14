@@ -1,8 +1,10 @@
 import Accelerate
+import AppKit
 @preconcurrency import AVFAudio
 import CoreML
 import FluidAudio
 import Foundation
+import os
 import Speech
 
 public struct ModelInstallProgress: Sendable, Equatable {
@@ -24,6 +26,8 @@ public struct ANETranscriptionResult: Sendable {
     public let engineUsed: EngineKind
     public let averageConfidence: Float
     public let lowConfidenceWords: [TranscriberConfidenceWord]
+    public let timedWords: [TimedSpeechWord]
+    public let acousticBoosterFixes: Int
 
     public var rtfx: Double {
         let sec = max(Double(latencyMs) / 1000.0, 0.001)
@@ -36,7 +40,9 @@ public struct ANETranscriptionResult: Sendable {
         speechDurationSeconds: Double,
         engineUsed: EngineKind,
         averageConfidence: Float = 1.0,
-        lowConfidenceWords: [TranscriberConfidenceWord] = []
+        lowConfidenceWords: [TranscriberConfidenceWord] = [],
+        timedWords: [TimedSpeechWord] = [],
+        acousticBoosterFixes: Int = 0
     ) {
         self.rawText = rawText
         self.latencyMs = latencyMs
@@ -44,11 +50,13 @@ public struct ANETranscriptionResult: Sendable {
         self.engineUsed = engineUsed
         self.averageConfidence = averageConfidence
         self.lowConfidenceWords = lowConfidenceWords
+        self.timedWords = timedWords
+        self.acousticBoosterFixes = acousticBoosterFixes
     }
 }
 
-/// Manages Core ML Apple Neural Engine models (`FluidAudio` Parakeet TDT v3/v2 + Silero VAD)
-/// alongside macOS 26 `SpeechAnalyzer` with strict idle memory eviction and decode-time hotword biasing.
+/// Manages Core ML Apple Neural Engine models (`FluidAudio` Parakeet Ultra / TDT v3 / v2 / 110M + Silero VAD
+/// + CTC 110M Acoustic Vocabulary Booster) alongside macOS 26 `SpeechAnalyzer` with strict idle eviction.
 public actor ANEEngineManager {
     public enum EngineFailure: LocalizedError {
         case modelNotDownloaded(EngineKind)
@@ -56,7 +64,7 @@ public actor ANEEngineManager {
         public var errorDescription: String? {
             switch self {
             case .modelNotDownloaded(let kind):
-                "\(kind.title) is not downloaded yet. Install it in Home -> Silicon Engine, or use Apple Neural Dictation."
+                "\(kind.title) is not downloaded yet. Install it in Settings -> Speech Model, or use Apple Neural Dictation."
             }
         }
     }
@@ -64,15 +72,21 @@ public actor ANEEngineManager {
     private var loadedVersion: AsrModelVersion?
     private var asrManager: AsrManager?
     private var vadManager: VadManager?
+    private var ctcModels: CtcModels?
+    private var boostingCache: (terms: [String], session: VocabularyBoostingSession)?
 
     public init() {}
 
     public nonisolated func isModelInstalled(_ kind: EngineKind) -> Bool {
         guard let version = Self.parakeetVersion(for: kind) else {
-            return true // System SpeechAnalyzer engines require 0 MB app download
+            return true
         }
         let dir = AsrModels.defaultCacheDirectory(for: version)
         return AsrModels.modelsExist(at: dir, version: version, encoderPrecision: .int8)
+    }
+
+    public nonisolated var isAcousticBoosterInstalled: Bool {
+        CtcModels.modelsExist(at: CtcModels.defaultCacheDirectory(for: .ctc110m))
     }
 
     public var isANEModelResident: Bool {
@@ -81,13 +95,16 @@ public actor ANEEngineManager {
 
     public var residentEngineTitle: String? {
         switch loadedVersion {
+        case .ultra: EngineKind.parakeetUltraANE.title
         case .v3: EngineKind.parakeetV3ANE.title
         case .v2: EngineKind.parakeetV2ANE.title
+        case .tdtCtc110m: EngineKind.parakeet110mANE.title
         default: nil
         }
     }
 
     /// Downloads and compiles Core ML weights for the 16-core Apple Neural Engine (`cpuAndNeuralEngine`).
+    /// Throttles progress callbacks to ~12 Hz so URLSession chunks never spam `@MainActor` or spike CPU.
     public func installModel(
         _ kind: EngineKind,
         onProgress: @escaping @Sendable (ModelInstallProgress) -> Void
@@ -95,6 +112,10 @@ public actor ANEEngineManager {
         guard let version = Self.parakeetVersion(for: kind) else { return }
 
         onProgress(ModelInstallProgress(engine: kind, fraction: 0.02, statusText: "Connecting to Hugging Face CDN..."))
+
+        let throttleLock = OSAllocatedUnfairLock<(time: TimeInterval, fraction: Double, label: String)>(
+            initialState: (0, -1, "")
+        )
 
         _ = try await AsrModels.download(
             version: version,
@@ -110,14 +131,30 @@ public actor ANEEngineManager {
             case .compiling(let modelName):
                 label = "Compiling \(modelName) for Apple Neural Engine..."
             }
-            onProgress(ModelInstallProgress(
-                engine: kind,
-                fraction: max(0.03, min(0.95, progress.fractionCompleted)),
-                statusText: label
-            ))
+            let frac = max(0.03, min(0.88, progress.fractionCompleted * 0.88))
+            let now = ProcessInfo.processInfo.systemUptime
+            let shouldEmit = throttleLock.withLock { state -> Bool in
+                let timeDelta = now - state.time
+                let fracDelta = abs(frac - state.fraction)
+                let labelChanged = label != state.label
+                if labelChanged || timeDelta >= 0.08 || fracDelta >= 0.015 {
+                    state = (now, frac, label)
+                    return true
+                }
+                return false
+            }
+            if shouldEmit {
+                onProgress(ModelInstallProgress(engine: kind, fraction: frac, statusText: label))
+            }
         }
 
-        // Also pre-install tiny Silero VAD (~2 MB) so speech gating works offline
+        // Optional CTC 110M acoustic phrase booster (failure never blocks core model usability)
+        if !isAcousticBoosterInstalled {
+            onProgress(ModelInstallProgress(engine: kind, fraction: 0.90, statusText: "Installing acoustic phrase booster (CTC 110M)..."))
+            _ = try? await CtcModels.download(variant: .ctc110m)
+        }
+
+        // Tiny Silero VAD (~2 MB) so speech gating works offline
         onProgress(ModelInstallProgress(engine: kind, fraction: 0.96, statusText: "Warming Silero VAD on Neural Engine..."))
         if vadManager == nil {
             vadManager = try? await VadManager()
@@ -135,8 +172,6 @@ public actor ANEEngineManager {
         try? FileManager.default.removeItem(at: dir)
     }
 
-    /// Pre-warms the chosen engine asynchronously (e.g. when the user presses down the trigger key)
-    /// so release-to-paste latency is ~50-85ms.
     public func prewarm(kind: EngineKind) async throws {
         guard let version = Self.parakeetVersion(for: kind) else { return }
         guard isModelInstalled(kind) else {
@@ -145,7 +180,7 @@ public actor ANEEngineManager {
         try await ensureParakeetLoaded(version: version)
     }
 
-    /// Evicts all loaded Core ML / ANE models and releases macOS 26 `SpeechModels` retention.
+    /// Evicts all loaded Core ML / ANE models, CTC booster weights, and macOS 26 `SpeechModels` retention.
     public func evictAllModels() async {
         if let manager = asrManager {
             await manager.cleanup()
@@ -153,18 +188,21 @@ public actor ANEEngineManager {
         asrManager = nil
         loadedVersion = nil
         vadManager = nil
+        ctcModels = nil
+        boostingCache = nil
         await SpeechModels.endRetention()
     }
 
     /// Transcribes 16kHz mono Float32 samples on the Apple Neural Engine using Silero VAD silence gating,
     /// Whisper-mode soft-speech hardware Auto-Gain (`vDSP`), progressive `BatchWindowReuseContext` caching,
-    /// and decode-time hotword biasing (`NemotronVocabularyBias` for Parakeet v3).
+    /// TDT joint vocabulary biasing, and optional CTC 110M acoustic phrase rescoring.
     public func transcribeParakeet(
         samples16k: ContiguousArray<Float>,
         kind: EngineKind,
         hotwords: [String],
         reuseContext: BatchWindowReuseContext? = nil,
         applyWhisperAGC: Bool = true,
+        useAcousticBooster: Bool = true,
         isLivePreview: Bool = false
     ) async throws -> ANETranscriptionResult {
         guard let version = Self.parakeetVersion(for: kind) else {
@@ -176,7 +214,6 @@ public actor ANEEngineManager {
 
         let t0 = ProcessInfo.processInfo.systemUptime
 
-        // Fast energy check before waking ANE: skip pure digital silence (< -56 dBFS RMS)
         guard samples16k.count >= 2400, !Self.isPureSilence(samples16k) else {
             return ANETranscriptionResult(rawText: "", latencyMs: 1, speechDurationSeconds: 0, engineUsed: kind)
         }
@@ -186,8 +223,6 @@ public actor ANEEngineManager {
             throw EngineFailure.modelNotDownloaded(kind)
         }
 
-        // Short-clip fast path (< 1.2s) or live progressive preview: skip VAD so `BatchWindowReuseContext`
-        // keeps byte-identical audio windows across previews and final commit (~25-45ms release latency!)
         var speechSamples: [Float]
         if isLivePreview || reuseContext != nil || samples16k.count <= 19_200 {
             speechSamples = Array(samples16k)
@@ -218,14 +253,13 @@ public actor ANEEngineManager {
             return ANETranscriptionResult(rawText: "", latencyMs: elapsed, speechDurationSeconds: 0, engineUsed: kind)
         }
 
-        // Whisper-mode soft-speech Auto-Gain (vDSP): lifts quiet whispering cleanly without clipping
         if applyWhisperAGC && !isLivePreview && reuseContext == nil {
             speechSamples = Self.applyWhisperAutoGain(speechSamples)
         }
 
-        // Inject live harvested code identifiers & user lexicon into v3 TDT joint top-K decoder logits
+        let normalizedHotwords = Self.normalizeHotwords(hotwords)
         if version.isV3Family {
-            let terms = Self.buildBiasTerms(from: hotwords)
+            let terms = normalizedHotwords.prefix(48).map { CustomVocabularyTerm(text: $0) }
             await manager.setCustomVocabulary(terms)
         }
 
@@ -237,44 +271,42 @@ public actor ANEEngineManager {
             reuse: reuseContext
         )
 
+        var finalText = result.text
+        var boosterFixes = 0
+
+        // Acoustic CTC Vocabulary Boosting (FluidAudio 0.18.7 dictation-precision thresholds)
+        if !isLivePreview,
+           useAcousticBooster,
+           !normalizedHotwords.isEmpty,
+           let tokenTimings = result.tokenTimings,
+           !tokenTimings.isEmpty,
+           let session = await ensureBoostingSession(for: normalizedHotwords),
+           let rescored = await session.rescore(text: result.text, tokenTimings: tokenTimings, audioSamples: speechSamples),
+           rescored.wasModified {
+            finalText = rescored.text
+            boosterFixes = rescored.replacements.filter(\.shouldReplace).count
+        }
+
         let elapsedMs = max(1, Int((ProcessInfo.processInfo.systemUptime - t0) * 1000))
         let speechSec = Double(speechSamples.count) / 16_000.0
-        let lowConfWords: [TranscriberConfidenceWord] = {
-            guard let timings = result.tokenTimings, !timings.isEmpty else { return [] }
-            var words: [TranscriberConfidenceWord] = []
-            var currentWord = ""
-            var minConf: Float = 1.0
-
-            func flush() {
-                let clean = currentWord.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
-                if clean.count >= 3, minConf < 0.72 {
-                    words.append(TranscriberConfidenceWord(word: clean, confidence: minConf))
-                }
-                currentWord = ""
-                minConf = 1.0
+        let timedWords = Self.extractTimedWords(from: result.tokenTimings ?? [])
+        let lowConfWords = timedWords
+            .filter {
+                let clean = $0.text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+                return clean.count >= 3 && $0.confidence < 0.72
             }
-
-            for t in timings {
-                if t.token.hasPrefix(" ") || t.token.hasPrefix("▁") {
-                    flush()
-                    currentWord = t.token.replacingOccurrences(of: "▁", with: "")
-                    minConf = t.confidence
-                } else {
-                    currentWord += t.token
-                    minConf = min(minConf, t.confidence)
-                }
-            }
-            flush()
-            return Array(words.prefix(4))
-        }()
+            .prefix(4)
+            .map { TranscriberConfidenceWord(word: $0.text.trimmingCharacters(in: .punctuationCharacters), confidence: $0.confidence) }
 
         return ANETranscriptionResult(
-            rawText: result.text,
+            rawText: finalText,
             latencyMs: elapsedMs,
             speechDurationSeconds: speechSec,
             engineUsed: kind,
             averageConfidence: result.confidence,
-            lowConfidenceWords: lowConfWords
+            lowConfidenceWords: Array(lowConfWords),
+            timedWords: timedWords,
+            acousticBoosterFixes: boosterFixes
         )
     }
 
@@ -287,9 +319,11 @@ public actor ANEEngineManager {
     ) async throws -> ASRResult {
         let effectiveKind: EngineKind = (kind.requiresDownload && isModelInstalled(kind))
             ? kind
-            : (isModelInstalled(.parakeetV3ANE) ? .parakeetV3ANE : .parakeetV2ANE)
+            : (isModelInstalled(.parakeetUltraANE) ? .parakeetUltraANE
+               : (isModelInstalled(.parakeetV3ANE) ? .parakeetV3ANE
+                  : (isModelInstalled(.parakeetV2ANE) ? .parakeetV2ANE : .parakeet110mANE)))
         guard let version = Self.parakeetVersion(for: effectiveKind), isModelInstalled(effectiveKind) else {
-            throw EngineFailure.modelNotDownloaded(.parakeetV3ANE)
+            throw EngineFailure.modelNotDownloaded(.parakeetUltraANE)
         }
 
         try await ensureParakeetLoaded(version: version)
@@ -298,7 +332,8 @@ public actor ANEEngineManager {
         }
 
         if version.isV3Family {
-            await manager.setCustomVocabulary(Self.buildBiasTerms(from: hotwords))
+            let terms = Self.normalizeHotwords(hotwords).prefix(48).map { CustomVocabularyTerm(text: $0) }
+            await manager.setCustomVocabulary(terms)
         }
 
         let progressStream = await manager.transcriptionProgressStream
@@ -314,8 +349,6 @@ public actor ANEEngineManager {
         return try await manager.transcribeDiskBacked(url, decoderState: &decoderState)
     }
 
-    /// Hardware Accelerate `vDSP` Whisper-mode Auto-Gain Control.
-    /// Gently boosts quiet whispered speech (-52 dBFS ... -27 dBFS) toward -18 dBFS while capping gain and limiting peaks.
     public nonisolated static func applyWhisperAutoGain(_ samples: [Float]) -> [Float] {
         guard !samples.isEmpty else { return samples }
         var rms: Float = 0
@@ -323,7 +356,6 @@ public actor ANEEngineManager {
         vDSP_rmsqv(samples, 1, &rms, vDSP_Length(samples.count))
         vDSP_maxmgv(samples, 1, &peak, vDSP_Length(samples.count))
 
-        // Only engage boost for genuinely soft speech / whispering; leave normal speech untouched
         guard rms >= 0.0018, rms < 0.045, peak > 1e-5 else {
             return samples
         }
@@ -368,10 +400,40 @@ public actor ANEEngineManager {
         }
     }
 
+    private func ensureBoostingSession(for terms: [String]) async -> VocabularyBoostingSession? {
+        guard !terms.isEmpty, isAcousticBoosterInstalled else { return nil }
+        if ctcModels == nil {
+            let dir = CtcModels.defaultCacheDirectory(for: .ctc110m)
+            ctcModels = try? await CtcModels.loadDirect(from: dir, variant: .ctc110m)
+        }
+        guard let ctcModels else { return nil }
+        if let boostingCache, boostingCache.terms == terms {
+            return boostingCache.session
+        }
+        let context = CustomVocabularyContext(
+            terms: terms.map { CustomVocabularyTerm(text: $0) },
+            minSimilarity: 0.68
+        )
+        // Dictation-precision thresholds from FluidAudio 0.18.7 (#967): acoustics-only win, minSimilarity 0.70
+        let thresholds = VocabularyBoostingSession.Thresholds(cbw: 0, minSimilarity: 0.70)
+        guard let session = try? await VocabularyBoostingSession(
+            vocabulary: context,
+            ctcModels: ctcModels,
+            config: VocabularyBoostingSession.itnDefaultConfig,
+            thresholds: thresholds
+        ) else {
+            return nil
+        }
+        boostingCache = (terms, session)
+        return session
+    }
+
     private static func parakeetVersion(for kind: EngineKind) -> AsrModelVersion? {
         switch kind {
+        case .parakeetUltraANE: .ultra
         case .parakeetV3ANE: .v3
         case .parakeetV2ANE: .v2
+        case .parakeet110mANE: .tdtCtc110m
         case .appleDictationANE, .appleSpeechANE: nil
         }
     }
@@ -385,18 +447,59 @@ public actor ANEEngineManager {
         return rms < 0.0012
     }
 
-    private static func buildBiasTerms(from words: [String]) -> [CustomVocabularyTerm] {
+    private static func normalizeHotwords(_ words: [String]) -> [String] {
         var seen = Set<String>()
-        var terms: [CustomVocabularyTerm] = []
+        var terms: [String] = []
         for raw in words {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard trimmed.count >= 3, trimmed.count <= 40 else { continue }
             let key = trimmed.lowercased()
             if seen.insert(key).inserted {
-                terms.append(CustomVocabularyTerm(text: trimmed))
-                if terms.count >= 48 { break }
+                terms.append(trimmed)
+                if terms.count >= 96 { break }
             }
         }
         return terms
+    }
+
+    /// Merges SentencePiece tokens (`▁` or leading space starts a word) into timed words with averaged confidence.
+    public nonisolated static func extractTimedWords(from tokens: [TokenTiming]) -> [TimedSpeechWord] {
+        var words: [TimedSpeechWord] = []
+        var text = ""
+        var start: TimeInterval = 0
+        var end: TimeInterval = 0
+        var confSum: Float = 0
+        var confCount = 0
+
+        func flush() {
+            guard !text.isEmpty, confCount > 0 else { return }
+            words.append(TimedSpeechWord(
+                text: text,
+                startTime: start,
+                endTime: end,
+                confidence: confSum / Float(confCount)
+            ))
+            text = ""
+            confSum = 0
+            confCount = 0
+        }
+
+        for token in tokens {
+            if token.token.hasPrefix("▁") || token.token.hasPrefix(" ") {
+                flush()
+                text = token.token.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "▁", with: "")
+                start = token.startTime
+                confSum = token.confidence
+                confCount = 1
+            } else {
+                if text.isEmpty { start = token.startTime }
+                text += token.token
+                confSum += token.confidence
+                confCount += 1
+            }
+            end = token.endTime
+        }
+        flush()
+        return words
     }
 }

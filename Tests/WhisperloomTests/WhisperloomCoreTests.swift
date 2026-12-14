@@ -26,7 +26,7 @@ struct WhisperloomCoreTests {
     func appliesSpokenEditingCommands() {
         let raw = "let us ship Tuesday. scratch that let us ship Thursday new line see you then"
         let out = engine.deterministicStage(raw: raw, vocabulary: [])
-        #expect(out == "Let us ship Thursday\nsee you then")
+        #expect(out == "Let us ship Thursday\nSee you then")
     }
 
     @Test("Harvests live AX code symbols and resolves spoken identifiers in code editors")

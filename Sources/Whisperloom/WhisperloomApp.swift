@@ -18,16 +18,23 @@ struct WhisperloomApp: App {
         _hudController = State(initialValue: hudController)
     }
 
+    private var preferredScheme: ColorScheme? {
+        switch coordinator.store.preferences.appearanceTheme {
+        case .system: nil
+        case .dark: .dark
+        case .archivalPaper: .light
+        }
+    }
+
     var body: some Scene {
         Window("Whisperloom", id: "workspace") {
             WorkspaceRootView(
                 coordinator: coordinator,
                 selectedSection: $selectedSection
             )
-            .tint(WhisperloomTheme.accent)
+            .preferredColorScheme(preferredScheme)
         }
-        .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 980, height: 660)
+        .defaultSize(width: 960, height: 640)
         .commands {
             CommandGroup(replacing: .appSettings) {
                 Button("Settings...") {
@@ -42,7 +49,7 @@ struct WhisperloomApp: App {
                 coordinator: coordinator,
                 selectedSection: $selectedSection
             )
-            .tint(WhisperloomTheme.accent)
+            .preferredColorScheme(preferredScheme)
         } label: {
             Image(systemName: coordinator.phase.isRecordingOrBusy ? "waveform.circle.fill" : "waveform")
                 .symbolRenderingMode(.hierarchical)

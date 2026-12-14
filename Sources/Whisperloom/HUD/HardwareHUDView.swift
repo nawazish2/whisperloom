@@ -46,13 +46,15 @@ private struct NotchFusionHUDView: View {
                 HStack(spacing: 6) {
                     if case .listening(_, let isCommand) = coordinator.phase {
                         CALayerWaveformView(
-                            bands: Array(coordinator.spectrumBands.suffix(10)),
-                            barCount: 10,
+                            bands: coordinator.spectrumBands,
+                            rms: coordinator.rmsEnergy,
+                            barCount: 11,
                             barWidth: 2.0,
                             barSpacing: 1.8,
-                            color: isCommand ? .systemOrange : .white
+                            color: isCommand ? .systemOrange : .white,
+                            style: .scrollingTrace
                         )
-                        .frame(width: 42, height: 14)
+                        .frame(width: 46, height: 14)
                     }
 
                     if coordinator.phase.isRecordingOrBusy {
@@ -83,34 +85,18 @@ private struct NotchFusionHUDView: View {
                         .frame(width: 64, height: 4)
                 }
 
-                Text(headlineText)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.94))
+                bottomHeadline
                     .lineLimit(1)
                     .truncationMode(.head)
 
                 Spacer(minLength: 6)
 
-                if case .permissionRevoked(_, let anchor) = coordinator.phase {
-                    Button("Fix") {
-                        coordinator.permissions.openSystemPane(anchor)
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.black)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3)
-                    .background(.white, in: .capsule)
-                } else if let trailing = trailingBadge {
-                    Text(trailing)
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.52))
-                }
+                bottomAction
             }
             .padding(.horizontal, 22)
             .frame(height: 36)
         }
-        .frame(width: notchWidth + 152, height: notchHeight + 36)
+        .frame(width: notchWidth + 168, height: notchHeight + 36)
         .background {
             NotchWingShape(shoulderRadius: 11, bottomRadius: 20)
                 .fill(Color.black)
@@ -122,6 +108,78 @@ private struct NotchFusionHUDView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .animation(reduceMotion ? .easeOut(duration: 0.1) : WhisperloomTheme.springFast, value: coordinator.phase)
+    }
+
+    @ViewBuilder
+    private var bottomHeadline: some View {
+        if case .listening(_, let isCommand) = coordinator.phase, !coordinator.liveTranscript.isEmpty {
+            let live = coordinator.liveTranscript
+            let sep = (live.confirmed.isEmpty || live.hypothesis.isEmpty) ? "" : " "
+            let confirmed = Text(live.confirmed).foregroundStyle(.white.opacity(0.95))
+            let hypothesis = Text(live.hypothesis).foregroundStyle(.white.opacity(0.55))
+            Text("\(confirmed)\(sep)\(hypothesis)")
+                .font(.system(size: 12.5, weight: .medium))
+                .accessibilityLabel(isCommand ? "Command preview" : "Live transcript")
+        } else {
+            Text(headlineText)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.94))
+        }
+    }
+
+    @ViewBuilder
+    private var bottomAction: some View {
+        switch coordinator.phase {
+        case .cancelled(let canUndo) where canUndo:
+            Button("Undo") {
+                coordinator.undoCancelledDictation()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.black)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 3.5)
+            .background(.white, in: .capsule)
+        case .unpasted(let text):
+            HStack(spacing: 6) {
+                Button("Copy") {
+                    coordinator.copyUnpastedText(text)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+                .background(.white.opacity(0.16), in: .capsule)
+
+                Button("Allow") {
+                    coordinator.permissions.promptAccessibility()
+                    coordinator.dismissHUDCard()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.black)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+                .background(.white, in: .capsule)
+            }
+        case .permissionRevoked(_, let anchor):
+            Button("Fix") {
+                coordinator.permissions.openSystemPane(anchor)
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.black)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
+            .background(.white, in: .capsule)
+        default:
+            if let trailing = trailingBadge {
+                Text(trailing)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.52))
+            }
+        }
     }
 
     @ViewBuilder
@@ -137,6 +195,14 @@ private struct NotchFusionHUDView: View {
                 .frame(width: 6, height: 6)
         case .tooQuiet:
             Image(systemName: "mic.slash")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.orange)
+        case .cancelled:
+            Image(systemName: "arrow.uturn.backward.circle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.8))
+        case .unpasted:
+            Image(systemName: "doc.on.clipboard")
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(.orange)
         case .committed:
@@ -163,6 +229,10 @@ private struct NotchFusionHUDView: View {
             return "SYNC"
         case .tooQuiet:
             return "QUIET"
+        case .cancelled:
+            return "UNDO"
+        case .unpasted:
+            return "COPY"
         case .committed(_, let wpm, _):
             return wpm > 0 ? "\(wpm)" : "DONE"
         case .permissionRevoked, .error:
@@ -186,7 +256,11 @@ private struct NotchFusionHUDView: View {
         case .polishing:
             return "Refining..."
         case .tooQuiet:
-            return "Didn't catch that — try speaking closer"
+            return "No speech heard. Move closer to your mic."
+        case .cancelled(let canUndo):
+            return canUndo ? "Dictation cancelled" : "Cancelled"
+        case .unpasted:
+            return "Copied, not pasted. Press ⌘V."
         case .committed(_, let wpm, _):
             return wpm > 0 ? "Inserted · \(wpm) WPM" : "Inserted"
         case .permissionRevoked(let msg, _):
@@ -234,7 +308,7 @@ private struct NotchWingShape: Shape {
     }
 }
 
-// MARK: - 2. Native macOS 26 Liquid Glass Capsule HUD (All 6 States + Accessibility Fallbacks)
+// MARK: - 2. Native macOS 26 Liquid Glass Capsule HUD (All States + Cancel Undo + Unpasted + Accessibility)
 
 private struct LiquidGlassCapsuleHUDView: View {
     @Environment(\.colorScheme) private var scheme
@@ -248,7 +322,7 @@ private struct LiquidGlassCapsuleHUDView: View {
         GlassEffectContainer(spacing: 8) {
             pillContent
                 .padding(.horizontal, 16)
-                .frame(width: 392, height: 48)
+                .frame(width: 404, height: 50)
                 .modifier(LiquidGlassSurfaceModifier(
                     reduceTransparency: reduceTransparency,
                     increasedContrast: contrast == .increased
@@ -289,6 +363,22 @@ private struct LiquidGlassCapsuleHUDView: View {
                     }
                     .lineLimit(1)
                     .accessibilityLabel("Inserted \(preview)")
+                } else if case .listening = coordinator.phase, !coordinator.liveTranscript.isEmpty {
+                    let live = coordinator.liveTranscript
+                    let sep = (live.confirmed.isEmpty || live.hypothesis.isEmpty) ? "" : " "
+                    let confirmed = Text(live.confirmed).foregroundStyle(.primary)
+                    let hypothesis = Text(live.hypothesis).foregroundStyle(.secondary)
+                    Text("\(confirmed)\(sep)\(hypothesis)")
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.head)
+
+                    if let sub = subtitleText {
+                        Text(sub)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 } else {
                     Text(primaryTitle)
                         .font(.system(size: 13, weight: .medium))
@@ -329,6 +419,16 @@ private struct LiquidGlassCapsuleHUDView: View {
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.orange)
                 .frame(width: 18, height: 18)
+        case .cancelled:
+            Image(systemName: "arrow.uturn.backward.circle.fill")
+                .font(.system(size: 15))
+                .foregroundStyle(.secondary)
+                .frame(width: 18, height: 18)
+        case .unpasted:
+            Image(systemName: "doc.on.clipboard")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.orange)
+                .frame(width: 18, height: 18)
         case .committed:
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 16))
@@ -352,10 +452,12 @@ private struct LiquidGlassCapsuleHUDView: View {
             HStack(spacing: 8) {
                 CALayerWaveformView(
                     bands: coordinator.spectrumBands,
+                    rms: coordinator.rmsEnergy,
                     barCount: 20,
                     barWidth: 2.0,
                     barSpacing: 1.7,
-                    color: isCommand ? .systemOrange : (scheme == .dark ? .white : .labelColor)
+                    color: isCommand ? .systemOrange : (scheme == .dark ? .white : .labelColor),
+                    style: .scrollingTrace
                 )
                 .frame(width: 74, height: 18)
 
@@ -392,6 +494,34 @@ private struct LiquidGlassCapsuleHUDView: View {
             LiquidGlassShimmerBar()
                 .frame(width: 72, height: 5)
 
+        case .cancelled(let canUndo):
+            if canUndo {
+                Button("Undo") {
+                    coordinator.undoCancelledDictation()
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            } else {
+                Button("Dismiss") {
+                    coordinator.dismissHUDCard()
+                }
+                .controlSize(.small)
+            }
+
+        case .unpasted(let text):
+            HStack(spacing: 6) {
+                Button("Copy") {
+                    coordinator.copyUnpastedText(text)
+                }
+                .controlSize(.small)
+                Button("Allow") {
+                    coordinator.permissions.promptAccessibility()
+                    coordinator.dismissHUDCard()
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            }
+
         case .permissionRevoked(_, let anchor):
             Button("Fix") {
                 coordinator.permissions.openSystemPane(anchor)
@@ -418,7 +548,11 @@ private struct LiquidGlassCapsuleHUDView: View {
         case .polishing:
             return "Refining..."
         case .tooQuiet:
-            return "Didn't catch that — speak a bit closer"
+            return "No speech heard. Speak a bit closer."
+        case .cancelled(let canUndo):
+            return canUndo ? "Dictation cancelled" : "Cancelled"
+        case .unpasted:
+            return "Copied, not pasted"
         case .committed(_, let wpm, _):
             return wpm > 0 ? "\(wpm) WPM · Inserted" : "Inserted"
         case .permissionRevoked(let msg, _):
@@ -435,6 +569,10 @@ private struct LiquidGlassCapsuleHUDView: View {
         case .listening(let locked, _):
             let key = coordinator.store.preferences.shortcut.pillGlyph
             return locked ? "Tap \(key) to finish" : "Release \(key) to paste"
+        case .cancelled(let canUndo):
+            return canUndo ? "Click Undo within 5s to transcribe anyway" : nil
+        case .unpasted:
+            return "Press ⌘V to paste, or allow Accessibility"
         default:
             return nil
         }

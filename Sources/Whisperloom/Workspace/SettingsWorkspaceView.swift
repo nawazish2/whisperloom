@@ -78,6 +78,18 @@ struct SettingsWorkspaceView: View {
 
                         rowDivider
 
+                        settingRow("Appearance") {
+                            Picker("", selection: $store.preferences.appearanceTheme) {
+                                ForEach(AppearanceTheme.allCases) { item in
+                                    Text(item.title).tag(item)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 210)
+                        }
+
+                        rowDivider
+
                         settingRow("Indicator style") {
                             Picker("", selection: $store.preferences.hudStyle) {
                                 ForEach(HUDSurfaceStyle.allCases) { item in
@@ -85,7 +97,6 @@ struct SettingsWorkspaceView: View {
                                 }
                             }
                             .labelsHidden()
-                            .tint(WhisperloomTheme.primaryInk(scheme))
                             .frame(width: 210)
                         }
 
@@ -125,6 +136,10 @@ struct SettingsWorkspaceView: View {
                 sectionGroup("Intelligence & Memory") {
                     VStack(spacing: 0) {
                         toggleRow("Live progressive ANE pre-decoding (instant release)", isOn: $store.preferences.enableLiveProgressiveANE)
+
+                        rowDivider
+
+                        toggleRow("CTC acoustic phrase booster for custom vocabulary", isOn: $store.preferences.useAcousticPhraseBooster)
 
                         rowDivider
 

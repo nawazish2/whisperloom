@@ -37,8 +37,10 @@ public enum WorkspaceSection: String, CaseIterable, Identifiable, Sendable {
 }
 
 public enum EngineKind: String, CaseIterable, Identifiable, Codable, Sendable {
+    case parakeetUltraANE
     case parakeetV3ANE
     case parakeetV2ANE
+    case parakeet110mANE
     case appleDictationANE
     case appleSpeechANE
 
@@ -46,8 +48,10 @@ public enum EngineKind: String, CaseIterable, Identifiable, Codable, Sendable {
 
     public var title: String {
         switch self {
+        case .parakeetUltraANE: "Parakeet Ultra (0.6B)"
         case .parakeetV3ANE: "Parakeet TDT v3 (0.6B)"
         case .parakeetV2ANE: "Parakeet TDT v2 (0.6B English)"
+        case .parakeet110mANE: "Parakeet TDT-CTC 110M"
         case .appleDictationANE: "Apple Neural Dictation"
         case .appleSpeechANE: "Apple SpeechAnalyzer"
         }
@@ -55,8 +59,10 @@ public enum EngineKind: String, CaseIterable, Identifiable, Codable, Sendable {
 
     public var badge: String {
         switch self {
-        case .parakeetV3ANE: "ANE · 25 Languages · Best Overall"
+        case .parakeetUltraANE: "ANE · 25 Languages · Highest Accuracy"
+        case .parakeetV3ANE: "ANE · 25 Languages · Balanced"
         case .parakeetV2ANE: "ANE · English Specialist"
+        case .parakeet110mANE: "ANE · Ultra-Low RAM"
         case .appleDictationANE: "Built-in · 0 MB Download"
         case .appleSpeechANE: "Built-in · Live Stream"
         }
@@ -64,10 +70,14 @@ public enum EngineKind: String, CaseIterable, Identifiable, Codable, Sendable {
 
     public var hardwareNote: String {
         switch self {
+        case .parakeetUltraANE:
+            "Moondream-refined Parakeet TDT v3 running on the 16-core Apple Neural Engine with optional CTC acoustic phrase boosting. 0% GPU."
         case .parakeetV3ANE:
-            "Open-source NVIDIA Parakeet TDT v3 compiled for Core ML on the 16-core Apple Neural Engine. 0% GPU, ~150x real-time speed."
+            "Open-source NVIDIA Parakeet TDT v3 compiled for Core ML on the Apple Neural Engine. 0% GPU, ~150x real-time speed."
         case .parakeetV2ANE:
             "English-focused Parakeet TDT v2 running on the Apple Neural Engine via Core ML with Silero VAD."
+        case .parakeet110mANE:
+            "Compact 110M English Parakeet model for lowest memory footprint and instant Neural Engine warm-up."
         case .appleDictationANE:
             "macOS 26 system speech daemon with live partial words and zero in-app model RAM."
         case .appleSpeechANE:
@@ -77,15 +87,33 @@ public enum EngineKind: String, CaseIterable, Identifiable, Codable, Sendable {
 
     public var requiresDownload: Bool {
         switch self {
-        case .parakeetV3ANE, .parakeetV2ANE: true
+        case .parakeetUltraANE, .parakeetV3ANE, .parakeetV2ANE, .parakeet110mANE: true
         case .appleDictationANE, .appleSpeechANE: false
         }
     }
 
     public var approximateSizeLabel: String {
         switch self {
+        case .parakeetUltraANE: "~630 MB Core ML"
         case .parakeetV3ANE, .parakeetV2ANE: "~460 MB Core ML"
+        case .parakeet110mANE: "~230 MB Core ML"
         case .appleDictationANE, .appleSpeechANE: "0 MB (System)"
+        }
+    }
+}
+
+public enum AppearanceTheme: String, CaseIterable, Identifiable, Codable, Sendable {
+    case system
+    case dark
+    case archivalPaper
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .system: "System"
+        case .dark: "Obsidian Dark"
+        case .archivalPaper: "Archival Paper"
         }
     }
 }
@@ -494,13 +522,15 @@ public enum SessionPhase: Equatable, Sendable {
     case transcribing
     case polishing
     case tooQuiet
+    case cancelled(canUndo: Bool)
+    case unpasted(text: String)
     case committed(preview: String, wpm: Int, lowConfidenceWords: [TranscriberConfidenceWord])
     case permissionRevoked(message: String, settingsAnchor: String)
     case error(String)
 
     public var isRecordingOrBusy: Bool {
         switch self {
-        case .idle, .tooQuiet, .committed, .permissionRevoked, .error: false
+        case .idle, .tooQuiet, .cancelled, .unpasted, .committed, .permissionRevoked, .error: false
         case .warmingEngine, .listening, .transcribing, .polishing: true
         }
     }

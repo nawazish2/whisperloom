@@ -168,4 +168,59 @@ struct LearningAndWERTests {
         #expect(report.jargonHitRateAfter >= 0.90)
         #expect(report.averageCleanupMs < 2.0)
     }
+
+    @Test("EDGE-10 deterministic spoken intelligence matches 10/10 real-world dictation cases")
+    func edge10SpokenIntelligenceBenchmark() {
+        let engine = TranscriptIntelligenceEngine()
+        let cases: [(name: String, raw: String, expected: String)] = [
+            ("Spoken number", "We processed twenty thousand records in thirty-five files", "We processed 20,000 records in 35 files"),
+            ("Indian number", "The budget is two lakh fifty thousand rupees", "The budget is 2,50,000 rupees"),
+            ("Percentage", "Latency dropped by ninety five percent today", "Latency dropped by 95% today"),
+            ("Self-repair", "Send the package to Pune, sorry, no, to Delhi tomorrow", "Send the package to Delhi tomorrow"),
+            ("Stutter", "I think and then and then we should ship it", "I think and then we should ship it"),
+            ("Spoken domain", "Check github dot com for the release", "Check github.com for the release"),
+            ("Spoken email", "Email me at nawazish at the rate gmail dot com", "Email me at nawazish@gmail.com"),
+            ("Spoken handle", "Ping at sign nawazish on Slack", "Ping @nawazish on Slack"),
+            ("Spoken punctuation", "Hello comma how are you question mark", "Hello, how are you?"),
+            ("Scratch that", "Let's meet Tuesday. Scratch that. Let's meet Friday.", "Let's meet Friday.")
+        ]
+
+        let t0 = ProcessInfo.processInfo.systemUptime
+        var passed = 0
+        for item in cases {
+            let actual = engine.deterministicStage(raw: item.raw, vocabulary: [])
+            if actual == item.expected {
+                passed += 1
+            } else {
+                print("[EDGE-10 DIFF] \(item.name): got \"\(actual)\" expected \"\(item.expected)\"")
+            }
+            #expect(actual == item.expected, "EDGE-10 mismatch on \(item.name)")
+        }
+        let elapsedMs = (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
+        print(String(format: "[BENCH:EDGE-10] score=%d/%d | avgMs=%.3f", passed, cases.count, elapsedMs / Double(cases.count)))
+    }
+
+    @Test("StreamingWordAgreement promotes stable sentences into confirmed prefix and keeps tail provisional")
+    func streamingWordAgreementSplitsConfirmedAndHypothesis() {
+        var agreement = StreamingWordAgreement()
+        let sentence = [
+            TimedSpeechWord(text: "Deploy", startTime: 0.0, endTime: 0.3, confidence: 0.95),
+            TimedSpeechWord(text: "the", startTime: 0.3, endTime: 0.4, confidence: 0.96),
+            TimedSpeechWord(text: "new", startTime: 0.4, endTime: 0.6, confidence: 0.92),
+            TimedSpeechWord(text: "build.", startTime: 0.6, endTime: 0.9, confidence: 0.94),
+            TimedSpeechWord(text: "Now", startTime: 1.0, endTime: 1.2, confidence: 0.85),
+            TimedSpeechWord(text: "test", startTime: 1.2, endTime: 1.5, confidence: 0.80)
+        ]
+
+        let pass1 = agreement.ingest(sentence, passConfidence: 0.9)
+        #expect(pass1.confirmed.isEmpty)
+        #expect(pass1.hypothesis.contains("Deploy"))
+
+        let pass2 = agreement.ingest(sentence, passConfidence: 0.9)
+        #expect(pass2.confirmed.isEmpty)
+
+        let pass3 = agreement.ingest(sentence, passConfidence: 0.9)
+        #expect(pass3.confirmed == "Deploy the new build.")
+        #expect(pass3.hypothesis == "Now test")
+    }
 }
