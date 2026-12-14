@@ -163,6 +163,39 @@ private struct NotchFusionHUDView: View {
                 .padding(.vertical, 3)
                 .background(.white, in: .capsule)
             }
+        case .sending:
+            Button("Don't send") {
+                coordinator.cancelPendingAutoSend()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.black)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
+            .background(.white, in: .capsule)
+        case .meetingDetected:
+            HStack(spacing: 6) {
+                Button("Start notes") {
+                    coordinator.acceptDetectedMeeting()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.black)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+                .background(.white, in: .capsule)
+
+                Button {
+                    coordinator.dismissDetectedMeeting()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.7))
+                        .frame(width: 18, height: 18)
+                        .background(.white.opacity(0.14), in: .circle)
+                }
+                .buttonStyle(.plain)
+            }
         case .permissionRevoked(_, let anchor):
             Button("Fix") {
                 coordinator.permissions.openSystemPane(anchor)
@@ -205,6 +238,14 @@ private struct NotchFusionHUDView: View {
             Image(systemName: "doc.on.clipboard")
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(.orange)
+        case .sending:
+            Image(systemName: "return")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.green)
+        case .meetingDetected:
+            Image(systemName: "video.fill")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.yellow)
         case .committed:
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 11.5))
@@ -233,6 +274,10 @@ private struct NotchFusionHUDView: View {
             return "UNDO"
         case .unpasted:
             return "COPY"
+        case .sending:
+            return "SEND"
+        case .meetingDetected:
+            return "CALL"
         case .committed(_, let wpm, _):
             return wpm > 0 ? "\(wpm)" : "DONE"
         case .permissionRevoked, .error:
@@ -261,6 +306,10 @@ private struct NotchFusionHUDView: View {
             return canUndo ? "Dictation cancelled" : "Cancelled"
         case .unpasted:
             return "Copied, not pasted. Press ⌘V."
+        case .sending(let app):
+            return "Sending to \(app)..."
+        case .meetingDetected(let platform, _):
+            return "\(platform) detected"
         case .committed(_, let wpm, _):
             return wpm > 0 ? "Inserted · \(wpm) WPM" : "Inserted"
         case .permissionRevoked(let msg, _):
@@ -358,7 +407,7 @@ private struct LiquidGlassCapsuleHUDView: View {
         switch coordinator.phase {
         case .listening, .warmingEngine, .transcribing, .polishing, .tooQuiet, .committed:
             return 16
-        case .cancelled, .unpasted, .permissionRevoked, .error:
+        case .cancelled, .unpasted, .sending, .meetingDetected, .permissionRevoked, .error:
             return 18
         case .idle:
             return 14
@@ -554,6 +603,58 @@ private struct LiquidGlassCapsuleHUDView: View {
                 }
                 .controlSize(.small)
                 .buttonStyle(.borderedProminent)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+
+        case .sending(let appName):
+            HStack(spacing: 10) {
+                Image(systemName: "return")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.green)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Sending to \(appName)...")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text("Hold Shift next time to paste only")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+                Button("Don't send") {
+                    coordinator.cancelPendingAutoSend()
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+
+        case .meetingDetected(let platform, _):
+            HStack(spacing: 10) {
+                Image(systemName: "video.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Meeting detected")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text(platform)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+                Button("Start notes") {
+                    coordinator.acceptDetectedMeeting()
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                Button {
+                    coordinator.dismissDetectedMeeting()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 20)
+                        .background(Color.primary.opacity(0.08), in: .circle)
+                }
+                .buttonStyle(.plain)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)

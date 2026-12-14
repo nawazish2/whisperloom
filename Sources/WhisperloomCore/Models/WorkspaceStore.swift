@@ -21,6 +21,15 @@ public struct PreferencesPayload: Codable, Sendable {
     public var muteSystemAudioWhileDictating: Bool = false
     public var keepHistory: Bool = true
     public var localeIdentifier: String = "en_US"
+    public var selectedMicrophoneUID: String = ""
+    public var enableAutoSendReturn: Bool = false
+    public var autoSendBundleIDs: [String] = [
+        "com.mitchellh.ghostty",
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "dev.warp.Warp-Stable"
+    ]
+    public var enableMeetingDetection: Bool = true
     public var blockedBundleIDs: [String] = Array(ImplicitLearningObserver.defaultBlockedBundleIDs).sorted()
     public var hasCompletedOnboarding: Bool = false
 
@@ -46,6 +55,15 @@ public struct PreferencesPayload: Codable, Sendable {
         muteSystemAudioWhileDictating = try c.decodeIfPresent(Bool.self, forKey: .muteSystemAudioWhileDictating) ?? false
         keepHistory = try c.decodeIfPresent(Bool.self, forKey: .keepHistory) ?? true
         localeIdentifier = try c.decodeIfPresent(String.self, forKey: .localeIdentifier) ?? "en_US"
+        selectedMicrophoneUID = try c.decodeIfPresent(String.self, forKey: .selectedMicrophoneUID) ?? ""
+        enableAutoSendReturn = try c.decodeIfPresent(Bool.self, forKey: .enableAutoSendReturn) ?? false
+        autoSendBundleIDs = try c.decodeIfPresent([String].self, forKey: .autoSendBundleIDs) ?? [
+            "com.mitchellh.ghostty",
+            "com.apple.Terminal",
+            "com.googlecode.iterm2",
+            "dev.warp.Warp-Stable"
+        ]
+        enableMeetingDetection = try c.decodeIfPresent(Bool.self, forKey: .enableMeetingDetection) ?? true
         blockedBundleIDs = try c.decodeIfPresent([String].self, forKey: .blockedBundleIDs)
             ?? Array(ImplicitLearningObserver.defaultBlockedBundleIDs).sorted()
         hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false

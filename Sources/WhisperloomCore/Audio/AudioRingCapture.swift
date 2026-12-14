@@ -46,6 +46,7 @@ public final class AudioRingCapture: @unchecked Sendable {
     ///   - onTelemetry: Real-time 24-band Bark vocal spectrum + RMS callback.
     ///   - onAnalyzerBuffer: Optional callback receiving converted buffers for `SpeechAnalyzer`.
     public func start(
+        inputDeviceUID: String? = nil,
         analyzerStreamFormat: AVAudioFormat? = nil,
         onTelemetry: @escaping @Sendable (AudioTelemetryFrame) -> Void,
         onAnalyzerBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)? = nil
@@ -54,6 +55,9 @@ public final class AudioRingCapture: @unchecked Sendable {
         spectrum.reset()
 
         let audioEngine = AVAudioEngine()
+        if let inputDeviceUID, !inputDeviceUID.isEmpty {
+            _ = AudioInputDeviceManager.bindInputDevice(uid: inputDeviceUID, to: audioEngine)
+        }
         let inputNode = audioEngine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
 

@@ -70,11 +70,82 @@ struct MeetingsWorkspaceView: View {
             }
             .frame(maxWidth: 420)
 
+            upcomingCalendarStrip
+                .frame(maxWidth: 460)
+
             Spacer()
+        }
+        .onAppear {
+            coordinator.calendarService.refreshAuthorizationState()
         }
         .padding(.horizontal, 40)
         .padding(.top, 36)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var upcomingCalendarStrip: some View {
+        WhisperloomSurface(padding: 14, cornerRadius: 12) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("Today's Calendar", systemImage: "calendar")
+                        .font(.callout.weight(.semibold))
+                    Spacer()
+                    if !coordinator.calendarService.authorizationGranted {
+                        Button("Connect Calendar") {
+                            Task { await coordinator.calendarService.requestAccessAndReload() }
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                    } else {
+                        Button("Refresh") {
+                            coordinator.calendarService.reloadUpcoming()
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.borderless)
+                    }
+                }
+
+                if coordinator.calendarService.authorizationGranted {
+                    if coordinator.calendarService.upcomingMeetings.isEmpty {
+                        Text("No upcoming meetings in the next 24 hours.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(coordinator.calendarService.upcomingMeetings.prefix(3)) { event in
+                            HStack(spacing: 10) {
+                                Circle()
+                                    .fill(event.isHappeningNow ? Color.green : Color.accentColor.opacity(0.6))
+                                    .frame(width: 6, height: 6)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(event.title)
+                                        .font(.callout.weight(.medium))
+                                        .lineLimit(1)
+                                    Text(event.startDate, style: .time)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("Start Notes") {
+                                    Task {
+                                        await coordinator.meetings.startMeeting(
+                                            title: event.title,
+                                            preferredEngine: coordinator.store.preferences.selectedEngine,
+                                            vocabulary: coordinator.store.vocabulary
+                                        )
+                                    }
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                } else {
+                    Text("Optional. Reads your macOS Calendar locally to pre-title meeting notes in one click.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
     }
 
     private func capabilityPill(_ text: String) -> some View {

@@ -9,7 +9,7 @@ struct WorkspaceRootView: View {
     @State private var showOnboarding = false
 
     private static let sidebarSections: [(title: String?, items: [WorkspaceSection])] = [
-        (nil, [.home, .history, .meetings, .files]),
+        (nil, [.home, .insights, .history, .meetings, .files]),
         ("Personalize", [.vocabulary, .styles]),
         ("App", [.settings])
     ]
@@ -114,6 +114,8 @@ struct WorkspaceRootView: View {
         switch selectedSection {
         case .home:
             HomeDashboardView(coordinator: coordinator, selectedSection: $selectedSection)
+        case .insights:
+            InsightsWorkspaceView(coordinator: coordinator)
         case .history:
             HistoryWorkspaceView(coordinator: coordinator)
         case .vocabulary:

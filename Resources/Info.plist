@@ -30,6 +30,8 @@
     <true/>
     <key>NSContactsUsageDescription</key>
     <string>Whisperloom optionally reads contact names locally on your Mac to seed your personal speech dictionary so names spell accurately. Contact data never leaves your Mac.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Whisperloom optionally reads upcoming macOS Calendar events locally so you can start pre-titled meeting notes in one click. Calendar data never leaves your Mac.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Whisperloom captures microphone audio locally while dictating or taking meeting notes. Audio never leaves your Mac.</string>
     <key>NSSpeechRecognitionUsageDescription</key>

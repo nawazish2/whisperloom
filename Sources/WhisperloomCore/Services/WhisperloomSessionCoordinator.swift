@@ -14,7 +14,9 @@ public final class WhisperloomSessionCoordinator {
     public let aneEngine: ANEEngineManager
     public let meetings: MeetingSessionController
     public let mediaStudio: MediaTranscriptionService
+    public let calendarService: CalendarMeetingsService
     public let learningDB: SQLiteLearningStore?
+    public private(set) var availableMicrophones: [AudioInputDevice] = []
 
     // Live UI & HUD state
     public private(set) var phase: SessionPhase = .idle
@@ -51,6 +53,9 @@ public final class WhisperloomSessionCoordinator {
     private let intelligence = TranscriptIntelligenceEngine()
     private let audioDucker = SystemAudioDucker()
     private let implicitLearner = ImplicitLearningObserver()
+    private let meetingDetector = MeetingActivityDetector()
+    private var pendingAutoSendTask: Task<Void, Never>?
+    private var activeDetectedCall: DetectedCall?
 
     private var systemSpeechRunner: AppleSystemSpeechRunner?
     private var progressiveReuseContext: BatchWindowReuseContext?
@@ -73,8 +78,10 @@ public final class WhisperloomSessionCoordinator {
         self.aneEngine = ane
         self.meetings = MeetingSessionController(aneEngine: ane)
         self.mediaStudio = MediaTranscriptionService(aneEngine: ane)
+        self.calendarService = CalendarMeetingsService()
         self.learningDB = try? SQLiteLearningStore()
         self.footprintMB = WorkspaceStore.currentFootprintMB()
+        self.availableMicrophones = AudioInputDeviceManager.availableInputs()
 
         seedSQLiteIfEmpty()
         learningDB?.pruneStaleCandidates()
@@ -90,6 +97,7 @@ public final class WhisperloomSessionCoordinator {
         }
 
         wireShortcutMonitor()
+        wireMeetingDetector()
         syncShortcutAndPermissions()
         startPermissionWatcher()
         Task { await AudioVault.shared.pruneExpired() }
@@ -173,9 +181,59 @@ public final class WhisperloomSessionCoordinator {
 
     // MARK: - Manual & Retry Controls
 
+    public func refreshMicrophones() {
+        availableMicrophones = AudioInputDeviceManager.availableInputs()
+    }
+
+    public func syncMeetingDetectionSetting() {
+        meetingDetector.isEnabled = store.preferences.enableMeetingDetection
+    }
+
+    public func cancelPendingAutoSend() {
+        pendingAutoSendTask?.cancel()
+        pendingAutoSendTask = nil
+        dismissHUDCard()
+    }
+
+    public func acceptDetectedMeeting() {
+        let title = activeDetectedCall?.suggestedTitle ?? "Meeting Notes"
+        if let bundle = activeDetectedCall?.bundleID {
+            meetingDetector.markDismissed(bundleID: bundle)
+        }
+        activeDetectedCall = nil
+        dismissHUDCard()
+        Task {
+            await meetings.startMeeting(
+                title: title,
+                preferredEngine: store.preferences.selectedEngine,
+                vocabulary: store.vocabulary
+            )
+        }
+    }
+
+    public func dismissDetectedMeeting() {
+        if let bundle = activeDetectedCall?.bundleID {
+            meetingDetector.markDismissed(bundleID: bundle)
+        }
+        activeDetectedCall = nil
+        dismissHUDCard()
+    }
+
+    private func wireMeetingDetector() {
+        meetingDetector.isEnabled = store.preferences.enableMeetingDetection
+        meetingDetector.onCallDetected = { [weak self] call in
+            guard let self, !self.phase.isRecordingOrBusy, !self.meetings.isRecording else { return }
+            self.activeDetectedCall = call
+            self.phase = .meetingDetected(platform: call.platformName, title: call.suggestedTitle)
+            self.onHUDChange?(true, self.activeContext)
+            self.scheduleHUDDismiss(afterMs: 18_000)
+        }
+    }
+
     public func toggleDictationFromUI() {
         switch phase {
-        case .idle, .tooQuiet, .cancelled, .unpasted, .committed, .permissionRevoked, .error:
+        case .idle, .tooQuiet, .cancelled, .unpasted, .sending, .meetingDetected, .committed, .permissionRevoked, .error:
+            cancelPendingAutoSend()
             Task { await beginDictation(locked: true) }
         case .listening:
             Task { await commitDictation() }
@@ -471,6 +529,7 @@ public final class WhisperloomSessionCoordinator {
                 self.systemSpeechRunner = runner
 
                 try audioCapture.start(
+                    inputDeviceUID: store.preferences.selectedMicrophoneUID,
                     analyzerStreamFormat: runner.analyzerFormat,
                     onTelemetry: { [weak self] frame in
                         Task { @MainActor [weak self] in
@@ -484,6 +543,7 @@ public final class WhisperloomSessionCoordinator {
                 )
             } else {
                 try audioCapture.start(
+                    inputDeviceUID: store.preferences.selectedMicrophoneUID,
                     analyzerStreamFormat: nil,
                     onTelemetry: { [weak self] frame in
                         Task { @MainActor [weak self] in
@@ -762,12 +822,33 @@ public final class WhisperloomSessionCoordinator {
                 liveTranscript = LiveTranscriptParts()
 
                 if deliveredViaPaste {
-                    phase = .committed(
-                        preview: processed.displayText,
-                        wpm: record.wordsPerMinute,
-                        lowConfidenceWords: lowConfidenceWords
-                    )
-                    scheduleHUDDismiss(afterMs: lowConfidenceWords.isEmpty ? 950 : 3200)
+                    let shiftHeld = NSEvent.modifierFlags.contains(.shift)
+                    let shouldAutoSend = store.preferences.enableAutoSendReturn
+                        && !shiftHeld
+                        && !processed.wasCommandMode
+                        && store.preferences.autoSendBundleIDs.contains(context.bundleID)
+
+                    if shouldAutoSend {
+                        phase = .sending(appName: context.appName)
+                        pendingAutoSendTask?.cancel()
+                        pendingAutoSendTask = Task { @MainActor [weak self] in
+                            try? await Task.sleep(for: .milliseconds(1500))
+                            guard let self, !Task.isCancelled else { return }
+                            if case .sending = self.phase {
+                                self.pasteEngine.synthesizeReturn()
+                                self.phase = .committed(preview: processed.displayText, wpm: record.wordsPerMinute, lowConfidenceWords: [])
+                                self.scheduleHUDDismiss(afterMs: 850)
+                            }
+                            self.pendingAutoSendTask = nil
+                        }
+                    } else {
+                        phase = .committed(
+                            preview: processed.displayText,
+                            wpm: record.wordsPerMinute,
+                            lowConfidenceWords: lowConfidenceWords
+                        )
+                        scheduleHUDDismiss(afterMs: lowConfidenceWords.isEmpty ? 950 : 3200)
+                    }
                 } else {
                     phase = .unpasted(text: processed.displayText)
                     scheduleHUDDismiss(afterMs: 5500)

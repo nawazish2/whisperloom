@@ -217,11 +217,17 @@ struct HomeDashboardView: View {
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                if coordinator.learningAnalytics.totalWordsDictated > 0 {
-                    Text(String(format: "%.1f fixes / 100 words", coordinator.learningAnalytics.correctionsPer100Words))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                Button {
+                    selectedSection = .insights
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("Insights")
+                        Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                    }
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                 }
+                .buttonStyle(.plain)
             }
             .padding(.horizontal, 4)
 
@@ -329,8 +335,8 @@ struct HomeDashboardView: View {
             HomeSetupTile(
                 symbol: "mic",
                 title: "Microphone",
-                value: micReady ? "Ready (16 kHz)" : "Permission needed",
-                detail: micReady ? "Zero idle capture" : "Allow microphone access",
+                value: micReady ? AudioInputDeviceManager.resolvedDisplayName(forUID: coordinator.store.preferences.selectedMicrophoneUID) : "Permission needed",
+                detail: micReady ? (coordinator.store.preferences.selectedMicrophoneUID.isEmpty ? "Follows macOS Sound" : "Pinned in Settings") : "Allow microphone access",
                 ready: micReady,
                 cardFill: cardFill,
                 cardStroke: cardStroke

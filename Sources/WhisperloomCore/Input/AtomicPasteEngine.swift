@@ -165,6 +165,18 @@ public final class AtomicPasteEngine {
         return (spoken, replacement)
     }
 
+    /// Synthesizes a Return keystroke for Auto-Send apps (e.g. Claude Code / Ghostty / Terminal / Slack).
+    public func synthesizeReturn() {
+        let source = CGEventSource(stateID: .hidSystemState)
+        let keyReturn = CGKeyCode(kVK_Return)
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: keyReturn, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: keyReturn, keyDown: false) else {
+            return
+        }
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+    }
+
     private func synthesizeCmdV() {
         let source = CGEventSource(stateID: .hidSystemState)
         let keyV = CGKeyCode(kVK_ANSI_V)

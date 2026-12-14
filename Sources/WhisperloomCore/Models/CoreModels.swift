@@ -2,6 +2,7 @@ import Foundation
 
 public enum WorkspaceSection: String, CaseIterable, Identifiable, Sendable {
     case home
+    case insights
     case history
     case vocabulary
     case styles
@@ -14,6 +15,7 @@ public enum WorkspaceSection: String, CaseIterable, Identifiable, Sendable {
     public var title: String {
         switch self {
         case .home: "Home"
+        case .insights: "Insights"
         case .history: "History"
         case .vocabulary: "Vocabulary"
         case .styles: "Styles"
@@ -26,6 +28,7 @@ public enum WorkspaceSection: String, CaseIterable, Identifiable, Sendable {
     public var icon: String {
         switch self {
         case .home: "house"
+        case .insights: "chart.bar"
         case .history: "clock"
         case .vocabulary: "textformat.abc"
         case .styles: "sparkles"
@@ -524,13 +527,15 @@ public enum SessionPhase: Equatable, Sendable {
     case tooQuiet
     case cancelled(canUndo: Bool)
     case unpasted(text: String)
+    case sending(appName: String)
+    case meetingDetected(platform: String, title: String)
     case committed(preview: String, wpm: Int, lowConfidenceWords: [TranscriberConfidenceWord])
     case permissionRevoked(message: String, settingsAnchor: String)
     case error(String)
 
     public var isRecordingOrBusy: Bool {
         switch self {
-        case .idle, .tooQuiet, .cancelled, .unpasted, .committed, .permissionRevoked, .error: false
+        case .idle, .tooQuiet, .cancelled, .unpasted, .sending, .meetingDetected, .committed, .permissionRevoked, .error: false
         case .warmingEngine, .listening, .transcribing, .polishing: true
         }
     }

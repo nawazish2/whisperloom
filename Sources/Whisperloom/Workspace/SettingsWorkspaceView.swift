@@ -77,6 +77,19 @@ struct SettingsWorkspaceView: View {
 
                         rowDivider
 
+                        settingRow("Microphone") {
+                            Picker("", selection: $store.preferences.selectedMicrophoneUID) {
+                                Text("Automatic (\(AudioInputDeviceManager.systemDefaultInput()?.name ?? "System Default"))").tag("")
+                                ForEach(coordinator.availableMicrophones) { mic in
+                                    Text(mic.name).tag(mic.id)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 230)
+                        }
+
+                        rowDivider
+
                         settingRow("Appearance") {
                             Picker("", selection: $store.preferences.appearanceTheme) {
                                 ForEach(AppearanceTheme.allCases) { item in
@@ -121,6 +134,17 @@ struct SettingsWorkspaceView: View {
                         rowDivider
 
                         toggleRow("Restore previous clipboard after pasting", isOn: $store.preferences.preserveClipboard)
+
+                        rowDivider
+
+                        toggleRow("Auto-send Return in terminals (Ghostty, Terminal, iTerm2, Warp)", isOn: $store.preferences.enableAutoSendReturn)
+
+                        rowDivider
+
+                        toggleRow("Detect active meetings (Zoom, Meet, Teams, FaceTime)", isOn: $store.preferences.enableMeetingDetection)
+                            .onChange(of: store.preferences.enableMeetingDetection) {
+                                coordinator.syncMeetingDetectionSetting()
+                            }
 
                         rowDivider
 
@@ -259,6 +283,9 @@ struct SettingsWorkspaceView: View {
             .padding(.bottom, 36)
             .frame(maxWidth: 760, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
+        }
+        .onAppear {
+            coordinator.refreshMicrophones()
         }
     }
 
