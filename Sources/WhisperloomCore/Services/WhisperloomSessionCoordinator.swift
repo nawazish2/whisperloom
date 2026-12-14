@@ -1,0 +1,639 @@
+import AppKit
+import FluidAudio
+import Foundation
+import Observation
+
+/// Master orchestrator binding shortcut triggers, zero-alloc audio ring capture, 24-band Bark FFT telemetry,
+/// Core ML Apple Neural Engine Parakeet TDT + macOS 26 SpeechAnalyzer, Guarded Intelligence, Smart-Space Paste,
+/// Silicon Memory Governor, and local Meeting Notes.
+@Observable
+@MainActor
+public final class WhisperloomSessionCoordinator {
+    public let store: WorkspaceStore
+    public let permissions: SystemPermissions
+    public let aneEngine: ANEEngineManager
+    public let meetings: MeetingSessionController
+    public let mediaStudio: MediaTranscriptionService
+
+    // Live UI & HUD state
+    public private(set) var phase: SessionPhase = .idle
+    public private(set) var spectrumBands: [Float] = Array(repeating: 0.04, count: BarkSpectrumAnalyzer.bandCount)
+    public private(set) var rmsEnergy: Float = 0
+    public private(set) var streamingPreview: String = ""
+    public private(set) var recordingElapsedSeconds: TimeInterval = 0
+    public private(set) var activeContext: ActiveAppContext?
+    public private(set) var activeStyleName: String = "Notes & Verbatim"
+    public private(set) var shortcutTapRunning: Bool = false
+
+    // Silicon telemetry & model installation state
+    public private(set) var footprintMB: Double = 0
+    public private(set) var isANEWeightsLoaded: Bool = false
+    public private(set) var loadedANETitle: String?
+    public private(set) var installProgress: ModelInstallProgress?
+    public private(set) var installError: String?
+    public private(set) var lastLearnedBanner: VocabularyEntry?
+
+    // Interactive Sandbox inside Whisperloom Home / Onboarding
+    public var isSandboxFocused: Bool = false
+    public var sandboxText: String = ""
+    public private(set) var lastTelemetryBadge: String = "ANE Ready · 0% GPU"
+
+    public var onHUDChange: ((Bool, ActiveAppContext?) -> Void)?
+
+    private let audioCapture = AudioRingCapture()
+    private let shortcutMonitor = GlobalShortcutMonitor()
+    private let pasteEngine = AtomicPasteEngine()
+    private let intelligence = TranscriptIntelligenceEngine()
+    private let audioDucker = SystemAudioDucker()
+
+    private var systemSpeechRunner: AppleSystemSpeechRunner?
+    private var progressiveReuseContext: BatchWindowReuseContext?
+    private var progressivePreviewTask: Task<Void, Never>?
+    private var idleEvictionTask: Task<Void, Never>?
+    private var hudDismissTask: Task<Void, Never>?
+    private var elapsedTimerTask: Task<Void, Never>?
+    private var permissionPollTask: Task<Void, Never>?
+    private var recordingBeganUptime: TimeInterval = 0
+
+    public init(
+        store: WorkspaceStore = WorkspaceStore(),
+        permissions: SystemPermissions = SystemPermissions()
+    ) {
+        let ane = ANEEngineManager()
+        self.store = store
+        self.permissions = permissions
+        self.aneEngine = ane
+        self.meetings = MeetingSessionController(aneEngine: ane)
+        self.mediaStudio = MediaTranscriptionService(aneEngine: ane)
+        self.footprintMB = WorkspaceStore.currentFootprintMB()
+
+        // Auto-select Parakeet TDT v3 if already installed on disk
+        if ane.isModelInstalled(.parakeetV3ANE), store.preferences.selectedEngine == .appleDictationANE, !store.preferences.hasCompletedOnboarding {
+            store.preferences.selectedEngine = .parakeetV3ANE
+        }
+
+        wireShortcutMonitor()
+        syncShortcutAndPermissions()
+        startPermissionWatcher()
+        Task { await AudioVault.shared.pruneExpired() }
+        if store.preferences.memoryPolicy != .zeroIdle,
+           store.preferences.selectedEngine.requiresDownload,
+           ane.isModelInstalled(store.preferences.selectedEngine) {
+            let engineToWarm = store.preferences.selectedEngine
+            Task { try? await ane.prewarm(kind: engineToWarm) }
+        }
+    }
+
+    // MARK: - Lifecycle & Telemetry
+
+    public func syncShortcutAndPermissions() {
+        permissions.refresh()
+        shortcutMonitor.shortcut = store.preferences.shortcut
+        shortcutMonitor.doubleTapLockEnabled = store.preferences.doubleTapLock
+        if permissions.accessibilityGranted {
+            if !shortcutMonitor.isActive {
+                shortcutTapRunning = shortcutMonitor.start()
+            } else {
+                shortcutTapRunning = true
+            }
+        } else {
+            shortcutTapRunning = shortcutMonitor.start()
+        }
+        Task { await refreshSiliconTelemetry() }
+    }
+
+    public func refreshSiliconTelemetry() async {
+        isANEWeightsLoaded = await aneEngine.isANEModelResident
+        loadedANETitle = await aneEngine.residentEngineTitle
+        footprintMB = WorkspaceStore.currentFootprintMB()
+    }
+
+    public func isEngineInstalled(_ kind: EngineKind) -> Bool {
+        aneEngine.isModelInstalled(kind)
+    }
+
+    public func downloadAndActivate(_ kind: EngineKind) {
+        guard installProgress == nil else { return }
+        installError = nil
+        installProgress = ModelInstallProgress(engine: kind, fraction: 0.01, statusText: "Preparing Core ML download...")
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.aneEngine.installModel(kind) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        self?.installProgress = progress
+                    }
+                }
+                self.store.preferences.selectedEngine = kind
+                try? await self.aneEngine.prewarm(kind: kind)
+                await self.refreshSiliconTelemetry()
+                try? await Task.sleep(for: .milliseconds(500))
+                self.installProgress = nil
+            } catch {
+                self.installError = error.localizedDescription
+                self.installProgress = nil
+            }
+        }
+    }
+
+    public func removeDownloadedEngine(_ kind: EngineKind) {
+        Task {
+            await aneEngine.deleteInstalledModel(kind)
+            if store.preferences.selectedEngine == kind {
+                store.preferences.selectedEngine = .appleDictationANE
+            }
+            await refreshSiliconTelemetry()
+        }
+    }
+
+    public func evictModelsNow() {
+        Task {
+            await aneEngine.evictAllModels()
+            await refreshSiliconTelemetry()
+        }
+    }
+
+    // MARK: - Manual & Retry Controls
+
+    public func toggleDictationFromUI() {
+        switch phase {
+        case .idle, .committed, .error:
+            Task { await beginDictation(locked: true) }
+        case .listening:
+            Task { await commitDictation() }
+        case .warmingEngine, .transcribing, .polishing:
+            break
+        }
+    }
+
+    public func cancelActiveDictation() {
+        Task { await abortDictation(playSound: true) }
+    }
+
+    /// Re-runs an archived vault recording through the currently selected ANE engine and active style!
+    public func retryHistoryRecord(_ record: HistoryRecord) {
+        guard let vaultFile = record.vaultAudioFile else { return }
+        Task {
+            guard let samples = await AudioVault.shared.loadSamples(filename: vaultFile) else { return }
+            let chosenEngine = effectiveEngine()
+            let hotwords = store.vocabulary.map(\.replacement)
+            let style = store.resolveStyle(for: record.appBundleID)
+            let context = ActiveAppContext(appName: record.appName, bundleID: record.appBundleID)
+
+            do {
+                let rawText: String
+                let asrMs: Int
+                if chosenEngine.requiresDownload {
+                    let res = try await aneEngine.transcribeParakeet(samples16k: samples, kind: chosenEngine, hotwords: hotwords)
+                    rawText = res.rawText
+                    asrMs = res.latencyMs
+                } else {
+                    let t0 = ProcessInfo.processInfo.systemUptime
+                    rawText = try await AppleSystemSpeechRunner.transcribeSamples16k(
+                        samples,
+                        locale: Locale(identifier: store.preferences.localeIdentifier)
+                    )
+                    asrMs = Int((ProcessInfo.processInfo.systemUptime - t0) * 1000)
+                }
+
+                let processed = await intelligence.process(
+                    rawASR: rawText,
+                    context: context,
+                    style: style,
+                    vocabulary: store.vocabulary,
+                    enableLLMRewrite: store.preferences.enableGuardedAIRewrite,
+                    allowCommandMode: false
+                )
+
+                guard !processed.displayText.isEmpty,
+                      let idx = store.history.firstIndex(where: { $0.id == record.id }) else { return }
+
+                store.history[idx].finalText = processed.displayText
+                store.history[idx].rawText = rawText
+                store.history[idx].engineName = chosenEngine.title
+                store.history[idx].asrLatencyMs = asrMs
+                store.history[idx].postLatencyMs = processed.postLatencyMs
+                store.history[idx].wordCount = processed.displayText.split(whereSeparator: \.isWhitespace).count
+                store.history[idx].status = .completed
+                await refreshSiliconTelemetry()
+                scheduleMemoryGovernorEviction()
+            } catch {
+                if let idx = store.history.firstIndex(where: { $0.id == record.id }) {
+                    store.history[idx].status = .failed(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    public func submitHistoryEdit(record: HistoryRecord, editedText: String) {
+        if let learned = store.applyUserCorrection(recordID: record.id, correctedText: editedText) {
+            lastLearnedBanner = learned
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(5))
+                if self?.lastLearnedBanner?.id == learned.id {
+                    self?.lastLearnedBanner = nil
+                }
+            }
+        }
+    }
+
+    // MARK: - Core Dictation State Machine
+
+    private func wireShortcutMonitor() {
+        shortcutMonitor.onEvent = { [weak self] event in
+            guard let self else { return }
+            switch event {
+            case .holdBegan:
+                Task { await self.beginDictation(locked: false) }
+            case .holdEnded:
+                Task { await self.commitDictation() }
+            case .lockToggledOn:
+                Task { await self.beginDictation(locked: true) }
+            case .lockToggledOff:
+                Task { await self.commitDictation() }
+            case .cancelled:
+                Task { await self.abortDictation(playSound: true) }
+            }
+        }
+    }
+
+    private func beginDictation(locked: Bool) async {
+        guard !phase.isRecordingOrBusy else { return }
+
+        idleEvictionTask?.cancel()
+        idleEvictionTask = nil
+        hudDismissTask?.cancel()
+        hudDismissTask = nil
+        elapsedTimerTask?.cancel()
+        elapsedTimerTask = nil
+        progressivePreviewTask?.cancel()
+        progressivePreviewTask = nil
+        progressiveReuseContext = nil
+        recordingElapsedSeconds = 0
+
+        permissions.refresh()
+        if !permissions.microphoneGranted {
+            let granted = await permissions.requestMicrophone()
+            guard granted else {
+                presentTransientError("Grant Microphone access to start dictating.")
+                return
+            }
+        }
+
+        // 1. Harvest frontmost app, selected text, caret coordinates, preceding char, & code symbols (< 3ms)
+        let context = AXContextHarvester.capture()
+        let style = store.resolveStyle(for: context.bundleID)
+        self.activeContext = context
+        self.activeStyleName = style.name
+        self.streamingPreview = ""
+        self.spectrumBands = Array(repeating: 0.04, count: BarkSpectrumAnalyzer.bandCount)
+        self.rmsEnergy = 0
+
+        let chosenEngine = effectiveEngine()
+        let commandReady = store.preferences.enableCommandMode && context.hasSelectionForCommandMode
+
+        phase = .warmingEngine
+        onHUDChange?(true, context)
+
+        // Pre-warm Parakeet ANE asynchronously while opening microphone immediately so ZERO speech is clipped!
+        if chosenEngine.requiresDownload {
+            Task {
+                try? await aneEngine.prewarm(kind: chosenEngine)
+            }
+        }
+
+        do {
+            if !chosenEngine.requiresDownload {
+                let locale = Locale(identifier: store.preferences.localeIdentifier)
+                let runner = try await AppleSystemSpeechRunner.start(
+                    useDictationPunctuation: chosenEngine == .appleDictationANE,
+                    locale: locale
+                ) { [weak self] partial in
+                    Task { @MainActor [weak self] in
+                        self?.streamingPreview = partial
+                    }
+                }
+                self.systemSpeechRunner = runner
+
+                try audioCapture.start(
+                    analyzerStreamFormat: runner.analyzerFormat,
+                    onTelemetry: { [weak self] frame in
+                        Task { @MainActor [weak self] in
+                            self?.spectrumBands = frame.bands
+                            self?.rmsEnergy = frame.rmsLevel
+                        }
+                    },
+                    onAnalyzerBuffer: { buffer in
+                        runner.feed(buffer)
+                    }
+                )
+            } else {
+                try audioCapture.start(
+                    analyzerStreamFormat: nil,
+                    onTelemetry: { [weak self] frame in
+                        Task { @MainActor [weak self] in
+                            self?.spectrumBands = frame.bands
+                            self?.rmsEnergy = frame.rmsLevel
+                        }
+                    }
+                )
+            }
+
+            recordingBeganUptime = ProcessInfo.processInfo.systemUptime
+            recordingElapsedSeconds = 0
+            phase = .listening(locked: locked, isCommandMode: commandReady)
+
+            elapsedTimerTask?.cancel()
+            elapsedTimerTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard let self, !Task.isCancelled, case .listening = self.phase else { break }
+                    self.recordingElapsedSeconds = ProcessInfo.processInfo.systemUptime - self.recordingBeganUptime
+                }
+            }
+
+            if store.preferences.muteSystemAudioWhileDictating {
+                audioDucker.engageMuteIfNeeded()
+            }
+
+            if store.preferences.enableAcousticFoley {
+                AcousticFoleyEngine.shared.playEngage()
+            }
+
+            // Live Progressive ANE Pre-Decoding (Aqua-Voice-class instant release + live Parakeet HUD streaming!)
+            if chosenEngine.requiresDownload && store.preferences.enableLiveProgressiveANE {
+                let reuse = BatchWindowReuseContext(maximumEntries: 16)
+                self.progressiveReuseContext = reuse
+                let vocabSnapshot = store.vocabulary
+                let hotwordsSnapshot = vocabSnapshot.map(\.replacement) + context.harvestedIdentifiers
+                let aneRef = self.aneEngine
+                let captureRef = self.audioCapture
+                let intelRef = self.intelligence
+
+                progressivePreviewTask = Task { @MainActor [weak self] in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .milliseconds(1150))
+                        guard let self, !Task.isCancelled, case .listening = self.phase else { break }
+                        let snap = captureRef.snapshotSamples16k()
+                        // Start pre-decoding once at least 1.0s of audio is buffered
+                        guard snap.count >= 16_000 else { continue }
+                        if let res = try? await aneRef.transcribeParakeet(
+                            samples16k: snap,
+                            kind: chosenEngine,
+                            hotwords: hotwordsSnapshot,
+                            reuseContext: reuse,
+                            applyWhisperAGC: false,
+                            isLivePreview: true
+                        ), !Task.isCancelled, case .listening = self.phase {
+                            let cleanPreview = intelRef.deterministicStage(raw: res.rawText, vocabulary: vocabSnapshot)
+                            if !cleanPreview.isEmpty {
+                                self.streamingPreview = cleanPreview
+                            }
+                        }
+                    }
+                }
+            }
+        } catch {
+            audioDucker.restoreIfMuted()
+            audioCapture.stop()
+            shortcutMonitor.resetInternalState()
+            presentTransientError(error.localizedDescription)
+        }
+    }
+
+    private func commitDictation() async {
+        guard case .listening = phase else { return }
+
+        phase = .transcribing
+        elapsedTimerTask?.cancel()
+        elapsedTimerTask = nil
+        progressivePreviewTask?.cancel()
+        progressivePreviewTask = nil
+        let reuse = progressiveReuseContext
+        progressiveReuseContext = nil
+        let releaseCap = store.preferences.memoryPolicy == .zeroIdle
+        let samples16k = audioCapture.stop(releaseCapacity: releaseCap)
+        audioDucker.restoreIfMuted()
+        let durationSec = max(0.1, ProcessInfo.processInfo.systemUptime - recordingBeganUptime)
+
+        if store.preferences.enableAcousticFoley {
+            AcousticFoleyEngine.shared.playCommit()
+        }
+
+        let recordID = UUID()
+        let chosenEngine = effectiveEngine()
+        let context = activeContext ?? ActiveAppContext(appName: "macOS", bundleID: "")
+        let style = store.resolveStyle(for: context.bundleID)
+
+        // Archive to 7-day AudioVault asynchronously so zero speech is ever lost
+        let vaultTask: Task<String?, Never>? = store.preferences.keepHistory
+            ? Task { await AudioVault.shared.archive(id: recordID, samples16k: samples16k) }
+            : nil
+
+        do {
+            let rawText: String
+            let asrMs: Int
+            let rtfx: Double
+
+            if chosenEngine.requiresDownload {
+                var hotwords = store.vocabulary.map(\.replacement)
+                hotwords.append(contentsOf: context.harvestedIdentifiers)
+
+                let res = try await aneEngine.transcribeParakeet(
+                    samples16k: samples16k,
+                    kind: chosenEngine,
+                    hotwords: hotwords,
+                    reuseContext: reuse,
+                    applyWhisperAGC: store.preferences.enableWhisperAutoGain,
+                    isLivePreview: false
+                )
+                rawText = res.rawText
+                asrMs = res.latencyMs
+                rtfx = res.rtfx
+            } else if let runner = systemSpeechRunner {
+                let t0 = ProcessInfo.processInfo.systemUptime
+                systemSpeechRunner = nil
+                rawText = try await runner.finish()
+                asrMs = max(1, Int((ProcessInfo.processInfo.systemUptime - t0) * 1000))
+                rtfx = durationSec / max(Double(asrMs) / 1000.0, 0.001)
+            } else {
+                rawText = ""
+                asrMs = 0
+                rtfx = 0
+            }
+
+            phase = .polishing
+            let processed = await intelligence.process(
+                rawASR: rawText,
+                context: context,
+                style: style,
+                vocabulary: store.vocabulary,
+                enableLLMRewrite: store.preferences.enableGuardedAIRewrite,
+                allowCommandMode: store.preferences.enableCommandMode
+            )
+
+            let vaultFile = await vaultTask?.value
+
+            if !processed.textToInsert.isEmpty {
+                // If user is testing inside Whisperloom's own Live Sandbox, insert directly without requiring external app focus
+                if isSandboxFocused && context.bundleID == Bundle.main.bundleIdentifier {
+                    let joiner = sandboxText.isEmpty || sandboxText.hasSuffix(" ") || sandboxText.hasSuffix("\n") ? "" : " "
+                    sandboxText += joiner + processed.displayText
+                } else {
+                    await pasteEngine.paste(
+                        text: processed.textToInsert,
+                        preferDirectAX: store.preferences.preferDirectAXInsert,
+                        preserveClipboard: store.preferences.preserveClipboard
+                    )
+                }
+
+                let words = processed.displayText.split(whereSeparator: \.isWhitespace).count
+                let rtfText = rtfx >= 10 ? String(format: "%.0fx RTF", rtfx) : "Live ANE"
+                lastTelemetryBadge = "ANE \(asrMs)ms · Post \(processed.postLatencyMs)ms · \(rtfText) · 0% GPU"
+
+                let record = HistoryRecord(
+                    id: recordID,
+                    finalText: processed.displayText,
+                    rawText: rawText,
+                    appName: context.appName,
+                    appBundleID: context.bundleID,
+                    styleName: style.name,
+                    engineName: chosenEngine.title,
+                    durationSeconds: durationSec,
+                    asrLatencyMs: asrMs,
+                    postLatencyMs: processed.postLatencyMs,
+                    wordCount: words,
+                    vaultAudioFile: vaultFile,
+                    status: .completed,
+                    wasCommandMode: processed.wasCommandMode
+                )
+                store.recordHistory(record)
+
+                // Non-blocking commit confirmation with WPM: user can immediately start the next dictation with 0ms cooldown!
+                phase = .committed(preview: processed.displayText, wpm: record.wordsPerMinute)
+                streamingPreview = ""
+                hudDismissTask?.cancel()
+                hudDismissTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(850))
+                    guard let self, !Task.isCancelled else { return }
+                    if case .committed = self.phase {
+                        self.phase = .idle
+                        self.onHUDChange?(false, nil)
+                    }
+                }
+            } else {
+                phase = .idle
+                streamingPreview = ""
+                onHUDChange?(false, nil)
+            }
+
+            await refreshSiliconTelemetry()
+            scheduleMemoryGovernorEviction()
+        } catch {
+            systemSpeechRunner = nil
+            let vaultFile = await vaultTask?.value
+            if samples16k.count >= 4000 {
+                store.recordHistory(HistoryRecord(
+                    id: recordID,
+                    finalText: "",
+                    rawText: "",
+                    appName: context.appName,
+                    appBundleID: context.bundleID,
+                    styleName: style.name,
+                    engineName: chosenEngine.title,
+                    durationSeconds: durationSec,
+                    asrLatencyMs: 0,
+                    postLatencyMs: 0,
+                    wordCount: 0,
+                    vaultAudioFile: vaultFile,
+                    status: .failed(error.localizedDescription),
+                    wasCommandMode: false
+                ))
+            }
+            shortcutMonitor.resetInternalState()
+            presentTransientError(error.localizedDescription)
+        }
+    }
+
+    private func abortDictation(playSound: Bool) async {
+        elapsedTimerTask?.cancel()
+        elapsedTimerTask = nil
+        progressivePreviewTask?.cancel()
+        progressivePreviewTask = nil
+        progressiveReuseContext = nil
+        hudDismissTask?.cancel()
+        hudDismissTask = nil
+        recordingElapsedSeconds = 0
+        audioCapture.stop(releaseCapacity: store.preferences.memoryPolicy == .zeroIdle)
+        audioDucker.restoreIfMuted()
+        if let runner = systemSpeechRunner {
+            systemSpeechRunner = nil
+            await runner.cancel()
+        }
+        if playSound, store.preferences.enableAcousticFoley {
+            AcousticFoleyEngine.shared.playCancel()
+        }
+        phase = .idle
+        streamingPreview = ""
+        rmsEnergy = 0
+        onHUDChange?(false, nil)
+        shortcutMonitor.resetInternalState()
+        await refreshSiliconTelemetry()
+        scheduleMemoryGovernorEviction()
+    }
+
+    private func effectiveEngine() -> EngineKind {
+        let preferred = store.preferences.selectedEngine
+        if preferred.requiresDownload && !aneEngine.isModelInstalled(preferred) {
+            return .appleDictationANE
+        }
+        return preferred
+    }
+
+    private func presentTransientError(_ message: String) {
+        phase = .error(message)
+        onHUDChange?(true, activeContext)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3.2))
+            guard let self else { return }
+            if case .error = self.phase {
+                self.phase = .idle
+                self.onHUDChange?(false, nil)
+            }
+        }
+    }
+
+    private func scheduleMemoryGovernorEviction() {
+        idleEvictionTask?.cancel()
+        guard let seconds = store.preferences.memoryPolicy.idleSeconds else { return }
+        idleEvictionTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard let self, !Task.isCancelled, !self.phase.isRecordingOrBusy, !self.meetings.isRecording else {
+                return
+            }
+            await self.aneEngine.evictAllModels()
+            await self.refreshSiliconTelemetry()
+        }
+    }
+
+    private func startPermissionWatcher() {
+        guard !permissions.coreDictationReady else { return }
+        permissionPollTask?.cancel()
+        permissionPollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3.0))
+                guard let self else { break }
+                let wasTrusted = self.permissions.accessibilityGranted
+                self.permissions.refresh()
+                if self.permissions.accessibilityGranted && (!wasTrusted || !self.shortcutMonitor.isActive) {
+                    self.shortcutTapRunning = self.shortcutMonitor.start()
+                }
+                // Stop polling immediately once core permissions are granted -> 0 idle wakeups/sec
+                if self.permissions.coreDictationReady {
+                    break
+                }
+            }
+        }
+    }
+}

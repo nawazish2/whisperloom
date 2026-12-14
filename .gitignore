@@ -1,0 +1,13 @@
+# SwiftPM & Build artifacts
+.build/
+.spm-cache/
+.swiftpm/
+build/
+DerivedData/
+
+# macOS & Editor metadata
+.DS_Store
+*.xcuserstate
+*.xcuserdatad/
+*.xcodeproj/
+*.xcworkspace/
