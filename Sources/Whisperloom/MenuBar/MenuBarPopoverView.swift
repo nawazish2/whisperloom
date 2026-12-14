@@ -3,9 +3,9 @@ import SwiftUI
 import WhisperloomCore
 
 struct MenuBarPopoverView: View {
-    @Environment(\.openWindow) private var openWindow
     let coordinator: WhisperloomSessionCoordinator
     @Binding var selectedSection: WorkspaceSection
+    var onOpenWorkspace: (WorkspaceSection) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -110,8 +110,6 @@ struct MenuBarPopoverView: View {
     }
 
     private func openWorkspace(_ section: WorkspaceSection) {
-        selectedSection = section
-        NSApp.activate(ignoringOtherApps: true)
-        openWindow(id: "workspace")
+        onOpenWorkspace(section)
     }
 }
