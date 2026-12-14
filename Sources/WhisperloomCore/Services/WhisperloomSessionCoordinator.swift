@@ -755,7 +755,9 @@ public final class WhisperloomSessionCoordinator {
 
             if !processed.textToInsert.isEmpty {
                 var deliveredViaPaste = true
-                if isSandboxFocused && context.bundleID == Bundle.main.bundleIdentifier {
+                let isOwnAppFrontmost = context.bundleID == Bundle.main.bundleIdentifier
+                let hasOtherTextFieldFocused = isOwnAppFrontmost && !isSandboxFocused && (NSApp.keyWindow?.firstResponder is NSTextView)
+                if isOwnAppFrontmost && !hasOtherTextFieldFocused {
                     let joiner = sandboxText.isEmpty || sandboxText.hasSuffix(" ") || sandboxText.hasSuffix("\n") ? "" : " "
                     sandboxText += joiner + processed.displayText
                 } else if !permissions.accessibilityGranted {
