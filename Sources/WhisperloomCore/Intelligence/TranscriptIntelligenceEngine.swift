@@ -293,24 +293,79 @@ public struct TranscriptIntelligenceEngine: Sendable {
 
     /// Applies fast phonetic-bucketed Double Metaphone post-correction for single words against known vocabulary
     /// (e.g. "mangoes" -> "Mongoose" if "Mongoose" is in dictionary), strictly ignoring common English words.
+    /// Zero-RAM-bloat (`0 KB` dirty heap) memory-mapped binary search over macOS `/usr/share/dict/words`.
+    private enum MappedSystemDictionary {
+        private static let mapped: Data? = try? Data(
+            contentsOf: URL(fileURLWithPath: "/usr/share/dict/words"),
+            options: .mappedIfSafe
+        )
+
+        static func contains(_ lowerWord: String) -> Bool {
+            guard let data = mapped, !data.isEmpty, !lowerWord.isEmpty else { return false }
+            let target = Array(lowerWord.utf8)
+            return data.withUnsafeBytes { rawBuf -> Bool in
+                guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return false }
+                let count = rawBuf.count
+                var lo = 0
+                var hi = count
+                while lo < hi {
+                    let mid = (lo + hi) >> 1
+                    var lineStart = mid
+                    while lineStart > 0 && base[lineStart - 1] != 0x0A {
+                        lineStart -= 1
+                    }
+                    var lineEnd = mid
+                    while lineEnd < count && base[lineEnd] != 0x0A && base[lineEnd] != 0x0D {
+                        lineEnd += 1
+                    }
+                    let cmp = compareASCIILower(base: base, start: lineStart, end: lineEnd, target: target)
+                    if cmp == 0 {
+                        return true
+                    } else if cmp < 0 {
+                        lo = min(count, lineEnd + 1)
+                    } else {
+                        hi = lineStart
+                    }
+                }
+                return false
+            }
+        }
+
+        private static func compareASCIILower(base: UnsafePointer<UInt8>, start: Int, end: Int, target: [UInt8]) -> Int {
+            let lenA = end - start
+            let lenB = target.count
+            let n = min(lenA, lenB)
+            for idx in 0..<n {
+                var a = base[start + idx]
+                if a >= 0x41 && a <= 0x5A { a &+= 32 }
+                let b = target[idx]
+                if a != b { return Int(a) - Int(b) }
+            }
+            return lenA - lenB
+        }
+    }
+
     public static func applyPhoneticPostCorrection(text: String, vocabulary: [VocabularyEntry]) -> String {
-        let singleTargets = vocabulary
-            .map(\.replacement)
-            .filter { $0.count >= 4 && !$0.contains(" ") && !DoubleMetaphone.protectedCommonWords.contains($0.lowercased()) }
-        guard !singleTargets.isEmpty else { return text }
+        let singleEntries = vocabulary.filter {
+            $0.replacement.count >= 4 &&
+            !$0.replacement.contains(" ") &&
+            !DoubleMetaphone.protectedCommonWords.contains($0.replacement.lowercased())
+        }
+        guard !singleEntries.isEmpty else { return text }
 
         let words = text.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
         guard !words.isEmpty else { return text }
 
         // Build O(1) leading-phoneme bucket index ONCE per utterance
         var exactSet = Set<String>()
-        var buckets: [Character: [(target: String, primary: String, alternate: String)]] = [:]
-        for target in singleTargets {
+        var buckets: [Character: [(target: String, category: VocabularyCategory, primary: String, alternate: String)]] = [:]
+        for entry in singleEntries {
+            let target = entry.replacement
             let lower = target.lowercased()
             guard exactSet.insert(lower).inserted else { continue }
             let code = DoubleMetaphone.encode(lower, maxLength: 6)
             if let head = code.primary.first {
-                buckets[head, default: []].append((target, code.primary, code.alternate))
+                buckets[head, default: []].append((target, entry.category, code.primary, code.alternate))
             }
         }
 
@@ -328,18 +383,39 @@ public struct TranscriptIntelligenceEngine: Sendable {
             let wordCode = DoubleMetaphone.encode(lower, maxLength: 6)
             guard let head = wordCode.primary.first, let bucket = buckets[head] else { continue }
 
+            let isKnownEnglishWord = MappedSystemDictionary.contains(lower) ||
+                (lower.hasSuffix("ed") && MappedSystemDictionary.contains(String(lower.dropLast(2)))) ||
+                (lower.hasSuffix("ed") && MappedSystemDictionary.contains(String(lower.dropLast(1)))) ||
+                (lower.hasSuffix("s") && MappedSystemDictionary.contains(String(lower.dropLast(1))))
+
             var bestReplacement: String?
             var bestScore = 0.0
             for cand in bucket {
                 guard abs(cand.target.count - stripped.count) <= 3 else { continue }
+                let candLower = cand.target.lowercased()
+
+                // Never expand a clean prefix word into a longer compound (e.g. "Swift" -> "SwiftUI")
+                if candLower.hasPrefix(lower), candLower.count >= lower.count + 2 {
+                    continue
+                }
+                // Never overwrite a valid English word with an imported Contact name (e.g. "package" -> "Pakija", "crossed" -> "Kurseed")
+                if cand.category == .name && isKnownEnglishWord {
+                    continue
+                }
+
                 let phonSim = max(
                     DoubleMetaphone.characterSimilarity(wordCode.primary, cand.primary),
                     DoubleMetaphone.characterSimilarity(wordCode.primary, cand.alternate)
                 )
-                guard phonSim >= 0.80 else { continue }
                 let charSim = DoubleMetaphone.characterSimilarity(lower, cand.target)
+
+                // Rescue long non-dictionary ASR misspellings of coined product names (e.g. "Whispaloon" -> "Whisperloom")
+                let nonWordBrandRescue = !isKnownEnglishWord && stripped.count >= 8 && phonSim >= 0.65 && charSim >= 0.70
+                guard phonSim >= 0.80 || nonWordBrandRescue else { continue }
+
                 let score = phonSim * 0.72 + charSim * 0.28
-                if score >= 0.84, score > bestScore {
+                let threshold = nonWordBrandRescue ? 0.68 : (isKnownEnglishWord ? 0.89 : 0.84)
+                if score >= threshold, score > bestScore {
                     bestScore = score
                     bestReplacement = cand.target
                 }

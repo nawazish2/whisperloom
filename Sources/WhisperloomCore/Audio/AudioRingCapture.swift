@@ -1,5 +1,6 @@
 @preconcurrency import AVFAudio
 import Foundation
+import os
 
 public struct AudioTelemetryFrame: Sendable {
     public let bands: [Float]
@@ -14,6 +15,11 @@ public struct AudioTelemetryFrame: Sendable {
 /// Captures microphone audio on demand into a pre-reserved 16kHz mono Float32 contiguous buffer
 /// for Apple Neural Engine models (Parakeet TDT / Silero VAD) while optionally streaming PCM buffers
 /// to macOS 26 `SpeechAnalyzer` and driving the 120Hz `BarkSpectrumAnalyzer`.
+///
+/// Hardened for real-world macOS hardware transitions:
+/// - Automatically recovers mid-utterance from `.AVAudioEngineConfigurationChange` (AirPods A2DP -> HFP switch,
+///   Bluetooth/USB mic hot-swap, or sample-rate renegotiation) without losing previously captured audio.
+/// - Gracefully falls back to system default input if a previously selected external microphone was unplugged.
 public final class AudioRingCapture: @unchecked Sendable {
     public enum CaptureError: LocalizedError {
         case invalidInputDevice
@@ -26,13 +32,24 @@ public final class AudioRingCapture: @unchecked Sendable {
         }
     }
 
+    private struct ActiveSessionConfig {
+        let inputDeviceUID: String?
+        let analyzerStreamFormat: AVAudioFormat?
+        let onTelemetry: @Sendable (AudioTelemetryFrame) -> Void
+        let onAnalyzerBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)?
+    }
+
     public static let sampleRate16k: Double = 16_000
 
+    private let logger = Logger(subsystem: "com.whisperloom.dictation", category: "AudioCapture")
     private let spectrum = BarkSpectrumAnalyzer()
     private let lock = NSLock()
     private var engine: AVAudioEngine?
     private var samples16k = ContiguousArray<Float>()
     private var configObserver: NSObjectProtocol?
+    private var activeConfig: ActiveSessionConfig?
+    private var rebindWorkItem: DispatchWorkItem?
+    private var isCapturing = false
 
     public init() {}
 
@@ -41,10 +58,6 @@ public final class AudioRingCapture: @unchecked Sendable {
     }
 
     /// Starts capturing microphone audio.
-    /// - Parameters:
-    ///   - analyzerStreamFormat: Optional format if simultaneously feeding macOS `SpeechAnalyzer`.
-    ///   - onTelemetry: Real-time 24-band Bark vocal spectrum + RMS callback.
-    ///   - onAnalyzerBuffer: Optional callback receiving converted buffers for `SpeechAnalyzer`.
     public func start(
         inputDeviceUID: String? = nil,
         analyzerStreamFormat: AVAudioFormat? = nil,
@@ -54,12 +67,50 @@ public final class AudioRingCapture: @unchecked Sendable {
         stop()
         spectrum.reset()
 
-        let audioEngine = AVAudioEngine()
-        if let inputDeviceUID, !inputDeviceUID.isEmpty {
-            _ = AudioInputDeviceManager.bindInputDevice(uid: inputDeviceUID, to: audioEngine)
+        let sessionConfig = ActiveSessionConfig(
+            inputDeviceUID: inputDeviceUID,
+            analyzerStreamFormat: analyzerStreamFormat,
+            onTelemetry: onTelemetry,
+            onAnalyzerBuffer: onAnalyzerBuffer
+        )
+
+        lock.lock()
+        // Pre-reserve 60 seconds of 16kHz mono Float32 (~3.8 MB) so normal dictations perform zero reallocations
+        samples16k.removeAll(keepingCapacity: true)
+        if samples16k.capacity < 16_000 * 60 {
+            samples16k.reserveCapacity(16_000 * 60)
         }
-        let inputNode = audioEngine.inputNode
-        let inputFormat = inputNode.outputFormat(forBus: 0)
+        activeConfig = sessionConfig
+        isCapturing = true
+        lock.unlock()
+
+        do {
+            try mountAndStartEngine(config: sessionConfig)
+        } catch {
+            lock.lock()
+            activeConfig = nil
+            isCapturing = false
+            lock.unlock()
+            throw error
+        }
+    }
+
+    private func mountAndStartEngine(config: ActiveSessionConfig) throws {
+        var audioEngine = AVAudioEngine()
+        if let uid = config.inputDeviceUID, !uid.isEmpty {
+            _ = AudioInputDeviceManager.bindInputDevice(uid: uid, to: audioEngine)
+        }
+
+        var inputNode = audioEngine.inputNode
+        var inputFormat = inputNode.outputFormat(forBus: 0)
+
+        // AirPods / Bluetooth HFP can briefly report 0 Hz during codec negotiation; retry once with default route
+        if inputFormat.sampleRate <= 0 || inputFormat.channelCount == 0 {
+            Thread.sleep(forTimeInterval: 0.08)
+            audioEngine = AVAudioEngine()
+            inputNode = audioEngine.inputNode
+            inputFormat = inputNode.outputFormat(forBus: 0)
+        }
 
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
             throw CaptureError.invalidInputDevice
@@ -73,24 +124,18 @@ public final class AudioRingCapture: @unchecked Sendable {
         )!
 
         let converter16k = AVAudioConverter(from: inputFormat, to: format16k)
-
         let streamConverter: AVAudioConverter?
-        if let analyzerStreamFormat, analyzerStreamFormat != inputFormat {
-            streamConverter = AVAudioConverter(from: inputFormat, to: analyzerStreamFormat)
+        if let analyzerFormat = config.analyzerStreamFormat, analyzerFormat != inputFormat {
+            streamConverter = AVAudioConverter(from: inputFormat, to: analyzerFormat)
         } else {
             streamConverter = nil
         }
 
-        lock.lock()
-        // Pre-reserve 60 seconds of 16kHz mono Float32 (~3.8 MB) so normal dictations perform zero reallocations
-        samples16k.removeAll(keepingCapacity: true)
-        if samples16k.capacity < 16_000 * 60 {
-            samples16k.reserveCapacity(16_000 * 60)
-        }
-        self.engine = audioEngine
-        lock.unlock()
-
         let spectrumRef = self.spectrum
+        let onTelemetry = config.onTelemetry
+        let onAnalyzerBuffer = config.onAnalyzerBuffer
+        let analyzerStreamFormat = config.analyzerStreamFormat
+
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
             guard let self else { return }
 
@@ -109,7 +154,6 @@ public final class AudioRingCapture: @unchecked Sendable {
                let ptr = pcm16.floatChannelData?[0] {
                 let count = Int(pcm16.frameLength)
                 self.lock.lock()
-                // Cap single recording buffer at 30 minutes max safety ceiling
                 if self.samples16k.count + count <= 16_000 * 1800 {
                     self.samples16k.append(contentsOf: UnsafeBufferPointer(start: ptr, count: count))
                 }
@@ -117,9 +161,9 @@ public final class AudioRingCapture: @unchecked Sendable {
             }
 
             // Optional streaming tap for Apple SpeechAnalyzer
-            if let onAnalyzerBuffer, let analyzerStreamFormat {
+            if let onAnalyzerBuffer, analyzerStreamFormat != nil {
                 if let streamConverter {
-                    if let converted = Self.convert(buffer: buffer, using: streamConverter, to: analyzerStreamFormat) {
+                    if let converted = Self.convert(buffer: buffer, using: streamConverter, to: analyzerStreamFormat!) {
                         onAnalyzerBuffer(converted)
                     }
                 } else if let copy = Self.copy(buffer: buffer) {
@@ -128,14 +172,80 @@ public final class AudioRingCapture: @unchecked Sendable {
             }
         }
 
+        let observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: audioEngine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.scheduleHotSwapRecovery()
+        }
+
+        lock.lock()
+        if let oldObs = configObserver {
+            NotificationCenter.default.removeObserver(oldObs)
+        }
+        self.configObserver = observer
+        self.engine = audioEngine
+        lock.unlock()
+
         audioEngine.prepare()
         try audioEngine.start()
+    }
+
+    /// Seamlessly rebuilds the `AVAudioEngine` input tap after a Bluetooth HFP switch or mic unplug/replug
+    /// while preserving all 16kHz samples captured so far in the utterance.
+    private func scheduleHotSwapRecovery() {
+        lock.lock()
+        guard isCapturing else {
+            lock.unlock()
+            return
+        }
+        rebindWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.performHotSwapRecovery()
+        }
+        rebindWorkItem = work
+        lock.unlock()
+
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.14, execute: work)
+    }
+
+    private func performHotSwapRecovery() {
+        lock.lock()
+        guard isCapturing, let config = activeConfig else {
+            lock.unlock()
+            return
+        }
+        let staleEngine = engine
+        engine = nil
+        if let obs = configObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configObserver = nil
+        }
+        lock.unlock()
+
+        if let staleEngine {
+            staleEngine.inputNode.removeTap(onBus: 0)
+            staleEngine.stop()
+            staleEngine.reset()
+        }
+
+        do {
+            try mountAndStartEngine(config: config)
+            logger.info("Recovered AVAudioEngine seamlessly after hardware configuration change")
+        } catch {
+            logger.error("Audio hot-swap recovery failed: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     /// Stops audio capture immediately, releases the hardware microphone tap, and returns captured 16kHz mono samples.
     @discardableResult
     public func stop(releaseCapacity: Bool = false) -> ContiguousArray<Float> {
         lock.lock()
+        isCapturing = false
+        activeConfig = nil
+        rebindWorkItem?.cancel()
+        rebindWorkItem = nil
         let activeEngine = engine
         engine = nil
         if let obs = configObserver {

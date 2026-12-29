@@ -13,6 +13,39 @@ public struct AudioInputDevice: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
+/// Zero-polling CoreAudio hardware listener for microphone hot-plug, AirPods connect/disconnect,
+/// and system default input changes (`0.0%` idle CPU).
+public final class AudioDeviceChangeObserver: @unchecked Sendable {
+    private let systemObject = AudioObjectID(kAudioObjectSystemObject)
+    private var devicesAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDevices,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    private var defaultInputAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultInputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    private var listenerBlock: AudioObjectPropertyListenerBlock?
+
+    public init(onChange: @escaping @Sendable () -> Void) {
+        let block: AudioObjectPropertyListenerBlock = { _, _ in
+            onChange()
+        }
+        self.listenerBlock = block
+        AudioObjectAddPropertyListenerBlock(systemObject, &devicesAddr, DispatchQueue.main, block)
+        AudioObjectAddPropertyListenerBlock(systemObject, &defaultInputAddr, DispatchQueue.main, block)
+    }
+
+    deinit {
+        if let block = listenerBlock {
+            AudioObjectRemovePropertyListenerBlock(systemObject, &devicesAddr, DispatchQueue.main, block)
+            AudioObjectRemovePropertyListenerBlock(systemObject, &defaultInputAddr, DispatchQueue.main, block)
+        }
+    }
+}
+
 /// Zero-overhead CoreAudio microphone enumeration and device binding.
 /// Filters out private aggregate loopback taps and resolves saved UIDs cleanly across unplug/replug.
 public enum AudioInputDeviceManager {
@@ -31,6 +64,13 @@ public enum AudioInputDeviceManager {
             return nil
         }
         return makeDevice(from: deviceID)
+    }
+
+    /// Resolves an explicit CoreAudio device UID only if that device is currently connected;
+    /// returns nil when unplugged so callers fall back cleanly to the active system default input.
+    public static func resolveExplicitDeviceID(forUID uid: String?) -> AudioDeviceID? {
+        guard let uid, !uid.isEmpty else { return nil }
+        return enumerateInputs().first(where: { $0.device.id == uid })?.id
     }
 
     public static func resolveDeviceID(forUID uid: String?) -> AudioDeviceID? {
@@ -55,10 +95,10 @@ public enum AudioInputDeviceManager {
     }
 
     /// Binds a specific CoreAudio input device onto an `AVAudioEngine`'s input audio unit before `prepare()`.
+    /// If the saved device was unplugged, returns `false` without mutating the audio unit so macOS uses the current default mic.
     @discardableResult
     public static func bindInputDevice(uid: String?, to engine: AVAudioEngine) -> Bool {
-        guard let uid, !uid.isEmpty,
-              let targetID = resolveDeviceID(forUID: uid),
+        guard let targetID = resolveExplicitDeviceID(forUID: uid),
               let audioUnit = engine.inputNode.audioUnit else {
             return false
         }

@@ -8,7 +8,8 @@ let package = Package(
     ],
     products: [
         .library(name: "WhisperloomCore", targets: ["WhisperloomCore"]),
-        .executable(name: "Whisperloom", targets: ["Whisperloom"])
+        .executable(name: "Whisperloom", targets: ["Whisperloom"]),
+        .executable(name: "whisperloom-bench", targets: ["WhisperloomBench"])
     ],
     dependencies: [
         .package(url: "https://github.com/FluidInference/FluidAudio.git", from: "0.18.0"),
@@ -45,6 +46,14 @@ let package = Package(
             name: "Whisperloom",
             dependencies: ["WhisperloomCore"],
             path: "Sources/Whisperloom",
+            swiftSettings: [
+                .enableUpcomingFeature("NonisolatedNonsendingByDefault")
+            ]
+        ),
+        .executableTarget(
+            name: "WhisperloomBench",
+            dependencies: ["WhisperloomCore"],
+            path: "Sources/WhisperloomBench",
             swiftSettings: [
                 .enableUpcomingFeature("NonisolatedNonsendingByDefault")
             ]

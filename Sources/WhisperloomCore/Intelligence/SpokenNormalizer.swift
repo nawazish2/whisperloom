@@ -158,8 +158,9 @@ public enum SpokenNormalizer {
         var tokens = tokens
         var i = 1
         while i < tokens.count {
-            let windowStart = max(0, i - 4)
-            let sentenceStart = (windowStart..<i).last { tokens[$0].trailing.contains(where: terminators.contains) }.map { $0 + 1 } ?? windowStart
+            let windowStart = max(0, i - 7)
+            let searchEnd = max(windowStart, i - 1)
+            let sentenceStart = (windowStart..<searchEnd).last { tokens[$0].trailing.contains(where: terminators.contains) }.map { $0 + 1 } ?? windowStart
             guard let onset = repairOnset(tokens, at: i),
                   let anchor = (sentenceStart..<i).last(where: { tokens[$0].word.lowercased() == tokens[onset].word.lowercased() }),
                   !subjectPronouns.contains(String(tokens[anchor].word.lowercased().prefix { $0 != "'" && $0 != "’" }))
@@ -169,6 +170,12 @@ public enum SpokenNormalizer {
                 i += 1
                 continue
             }
+            let anchorWasCapitalized = tokens[anchor].word.first?.isUppercase == true
+            var replacementWord = tokens[onset].word
+            if anchorWasCapitalized, let first = replacementWord.first, first.isLowercase {
+                replacementWord = first.uppercased() + replacementWord.dropFirst()
+            }
+            tokens[anchor].word = replacementWord
             tokens[anchor].trailing = tokens[onset].trailing
             tokens.removeSubrange((anchor + 1)...onset)
             i = anchor + 1
@@ -197,7 +204,7 @@ public enum SpokenNormalizer {
             let restart = tokens[end...].prefix(2).map { $0.word.lowercased() }
             return repairPrepositions.contains(restart[0]) && restart != ["in", "advance"] && !apologyLeads.contains(tokens[start - 1].word.lowercased()) ? end : nil
         }
-        let setOff = tokens[start - 1].trailing.contains(",") && (cues.count > 1 || tokens[end - 1].trailing.contains(","))
+        let setOff = tokens[start - 1].trailing.contains(where: clauseBreaks.contains) && (cues.count > 1 || tokens[end - 1].trailing.contains(","))
         let apologized = cues.count > 1 && cues.contains(["sorry"])
         return (setOff || apologized) && cues.contains(where: correctingCues.contains) ? end : nil
     }
@@ -367,6 +374,15 @@ public enum SpokenNormalizer {
         }
 
         let first = tokens[start]
+        if let rawInt = Int(first.core), (1...999).contains(rawInt),
+           open(start + 1), indianScales.contains(tokens[start + 1].key),
+           let scaleWord = single(start + 1, .scale) {
+            let expanded = rawInt * scaleWord.value
+            let unit = suffix(at: start + 2)
+            let endIdx = unit?.1 ?? (start + 2)
+            let formatted = expanded.formatted(.number.locale(Locale(identifier: "en_IN")))
+            return (first.leading + formatted + (unit?.0 ?? "") + tokens[endIdx - 1].trailing, endIdx)
+        }
         if first.core.wholeMatch(of: /\d+(?:[.,]\d+)*/) != nil, let (sym, end) = suffix(at: start + 1) {
             return (first.leading + first.core + sym + tokens[end - 1].trailing, end)
         }
@@ -537,6 +553,30 @@ public enum SpokenNormalizer {
                 capitalizeNext = true
                 i += 2
                 continue
+            }
+
+            if k == "at", i > 0, i + 1 < tokens.count, isDomain(key(i + 1)) {
+                let prevKey = key(i - 1)
+                let nonEmailLeads: Set<String> = [
+                    "look", "see", "available", "hosted", "live", "more", "visit", "check",
+                    "shop", "read", "watch", "listen", "apply", "register", "join",
+                    "us", "me", "them", "him", "her", "it", "page", "site", "website", "repo", "code", "docs"
+                ]
+                if !prevKey.isEmpty,
+                   !functionWords.contains(prevKey),
+                   !nonEmailLeads.contains(prevKey),
+                   tokens[i - 1].last.map({ !",.!;?:".contains($0) }) == true,
+                   out.last.map({ $0.isLetter || $0.isNumber || $0 == "." || $0 == "_" || $0 == "-" }) == true {
+                    // Lowercase the email local-part + domain
+                    if let spaceIdx = out.lastIndex(of: " ") {
+                        let localPart = out[out.index(after: spaceIdx)...].lowercased()
+                        out = String(out[...spaceIdx]) + localPart + "@" + tokens[i + 1].lowercased()
+                    } else {
+                        out = out.lowercased() + "@" + tokens[i + 1].lowercased()
+                    }
+                    i += 2
+                    continue
+                }
             }
 
             if let (words, sym, attach) = spokenSymbols.first(where: { matches($0.words, at: i) }) {

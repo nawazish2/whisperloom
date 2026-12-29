@@ -55,6 +55,8 @@ public final class WhisperloomSessionCoordinator {
     private let audioDucker = SystemAudioDucker()
     private let implicitLearner = ImplicitLearningObserver()
     private let meetingDetector = MeetingActivityDetector()
+    private var audioDeviceObserver: AudioDeviceChangeObserver?
+    private var sleepWakeObservers: [NSObjectProtocol] = []
     private var pendingAutoSendTask: Task<Void, Never>?
     private var activeDetectedCall: DetectedCall?
 
@@ -100,6 +102,7 @@ public final class WhisperloomSessionCoordinator {
 
         wireShortcutMonitor()
         wireMeetingDetector()
+        wireHardwareAndSleepLifecycle()
         syncShortcutAndPermissions()
         startPermissionWatcher()
         Task { await AudioVault.shared.pruneExpired() }
@@ -223,6 +226,45 @@ public final class WhisperloomSessionCoordinator {
             self.onHUDChange?(true, self.activeContext)
             self.scheduleHUDDismiss(afterMs: 18_000)
         }
+    }
+
+    private func wireHardwareAndSleepLifecycle() {
+        audioDeviceObserver = AudioDeviceChangeObserver { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.refreshMicrophones()
+            }
+        }
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let willSleep = wsCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.implicitLearner.stopWatching()
+                self.audioDucker.restoreIfMuted()
+                if self.phase.isRecordingOrBusy {
+                    await self.abortDictation(playSound: false)
+                }
+            }
+        }
+
+        let didWake = wsCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(350))
+                guard let self else { return }
+                self.refreshMicrophones()
+                self.syncShortcutAndPermissions()
+            }
+        }
+
+        sleepWakeObservers = [willSleep, didWake]
     }
 
     public func toggleDictationFromUI() {
@@ -941,6 +983,12 @@ public final class WhisperloomSessionCoordinator {
     private func effectiveEngine() -> EngineKind {
         let preferred = store.preferences.selectedEngine
         if preferred.requiresDownload && !aneEngine.isModelInstalled(preferred) {
+            for candidate in [EngineKind.parakeetUltraANE, .parakeetV3ANE, .parakeetV2ANE, .parakeet110mANE] {
+                if aneEngine.isModelInstalled(candidate) {
+                    store.preferences.selectedEngine = candidate
+                    return candidate
+                }
+            }
             return .appleDictationANE
         }
         return preferred

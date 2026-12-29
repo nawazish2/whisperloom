@@ -82,7 +82,28 @@ public actor ANEEngineManager {
             return true
         }
         let dir = AsrModels.defaultCacheDirectory(for: version)
-        return AsrModels.modelsExist(at: dir, version: version, encoderPrecision: .int8)
+        if AsrModels.modelsExist(at: dir, version: version, encoderPrecision: .int8) {
+            return true
+        }
+        return Self.hasCompleteLocalBundle(at: dir, version: version)
+    }
+
+    private nonisolated static func hasCompleteLocalBundle(at dir: URL, version: AsrModelVersion) -> Bool {
+        let fm = FileManager.default
+        func exists(_ name: String) -> Bool {
+            fm.fileExists(atPath: dir.appendingPathComponent(name).path)
+        }
+        guard exists("Preprocessor.mlmodelc"),
+              exists("Decoder.mlmodelc"),
+              exists("parakeet_vocab.json") else {
+            return false
+        }
+        let hasJoint = version.isV3Family ? exists("JointDecisionv3.mlmodelc") : exists("JointDecision.mlmodelc")
+        guard hasJoint else { return false }
+        if version.hasFusedEncoder {
+            return true
+        }
+        return exists("Encoder_v2.mlmodelc") || exists("Encoder.mlmodelc")
     }
 
     public nonisolated var isAcousticBoosterInstalled: Bool {
@@ -386,11 +407,30 @@ public actor ANEEngineManager {
         }
 
         let config = AsrModels.optimizedConfiguration(enableFP16: true)
-        let models = try await AsrModels.loadFromCache(
-            configuration: config,
+        let cacheDir = AsrModels.defaultCacheDirectory(for: version)
+        let models: AsrModels
+        if let localInt8 = try? AsrModels.loadLocal(
+            from: cacheDir,
             version: version,
+            configuration: config,
+            encoderPrecision: .int8,
             encoderComputeUnits: .cpuAndNeuralEngine
-        )
+        ) {
+            models = localInt8
+        } else if let localDefault = try? AsrModels.loadLocal(
+            from: cacheDir,
+            version: version,
+            configuration: config,
+            encoderComputeUnits: .cpuAndNeuralEngine
+        ) {
+            models = localDefault
+        } else {
+            models = try await AsrModels.loadFromCache(
+                configuration: config,
+                version: version,
+                encoderComputeUnits: .cpuAndNeuralEngine
+            )
+        }
         let manager = AsrManager(config: .default, models: models)
         self.asrManager = manager
         self.loadedVersion = version
@@ -452,7 +492,13 @@ public actor ANEEngineManager {
         var terms: [String] = []
         for raw in words {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.count >= 3, trimmed.count <= 40 else { continue }
+            guard trimmed.count >= 4, trimmed.count <= 40 else { continue }
+            // Multi-word phrases containing short all-caps acronyms (e.g. "Silero VAD", "Core ML")
+            // fragment SentencePiece trie boosting into single letters ("V Ad"); let deterministic lexicon resolve those cleanly.
+            let parts = trimmed.split(separator: " ")
+            if parts.count > 1 && parts.contains(where: { $0.count <= 3 && $0.allSatisfy(\.isUppercase) }) {
+                continue
+            }
             let key = trimmed.lowercased()
             if seen.insert(key).inserted {
                 terms.append(trimmed)
