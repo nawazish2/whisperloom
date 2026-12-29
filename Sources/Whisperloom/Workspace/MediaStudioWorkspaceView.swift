@@ -21,18 +21,10 @@ struct MediaStudioWorkspaceView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Transcribe")
-                            .font(WhisperloomTheme.displayTitle(28))
-                            .foregroundStyle(WhisperloomTheme.primaryInk(scheme))
-                        Text("Drop any audio or video file. Streams directly from disk on the Apple Neural Engine in ~1.2 MB constant RAM.")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(WhisperloomTheme.secondaryInk(scheme))
-                    }
-
-                    Spacer()
-
+                WorkspacePageHeader(
+                    "Transcribe",
+                    subtitle: "Drop any audio or video file. Streams from disk on the Apple Neural Engine in ~1.2 MB constant RAM."
+                ) {
                     WhisperloomPrimaryButton("Choose File", icon: "plus") {
                         openFilePicker()
                     }
@@ -52,10 +44,10 @@ struct MediaStudioWorkspaceView: View {
                     resultDisplayCard(result)
                 }
             }
-            .padding(.horizontal, 40)
-            .padding(.top, 42)
-            .padding(.bottom, 36)
-            .frame(maxWidth: 760, alignment: .leading)
+            .padding(.horizontal, WhisperloomTheme.pageHorizontalPadding)
+            .padding(.top, WhisperloomTheme.pageTopPadding)
+            .padding(.bottom, WhisperloomTheme.pageBottomPadding)
+            .frame(maxWidth: WhisperloomTheme.pageMaxWidth, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in

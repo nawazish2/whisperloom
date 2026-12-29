@@ -57,10 +57,12 @@ final class AppShellController {
             let hosting = NSHostingController(rootView: rootView)
             let created = NSWindow(contentViewController: hosting)
             created.title = "Whisperloom"
+            created.titleVisibility = .hidden
+            created.titlebarAppearsTransparent = true
             created.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             created.toolbarStyle = .unified
-            created.setContentSize(NSSize(width: 980, height: 660))
-            created.minSize = NSSize(width: 800, height: 540)
+            created.setContentSize(NSSize(width: 1040, height: 700))
+            created.minSize = NSSize(width: 840, height: 560)
             created.isReleasedWhenClosed = false
             created.center()
             created.setFrameAutosaveName("WhisperloomMainWindow")

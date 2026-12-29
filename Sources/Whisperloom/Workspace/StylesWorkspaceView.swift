@@ -6,116 +6,182 @@ struct StylesWorkspaceView: View {
     @Environment(\.colorScheme) private var scheme
     let coordinator: WhisperloomSessionCoordinator
 
+    private var theme: AppearanceTheme {
+        coordinator.store.preferences.appearanceTheme
+    }
+
     var body: some View {
         @Bindable var store = coordinator.store
 
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Styles")
-                            .font(WhisperloomTheme.displayTitle(28))
-                            .foregroundStyle(WhisperloomTheme.primaryInk(scheme))
-                        Text("Automatically adapts tone, punctuation, and code symbols to the app you are typing into.")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(WhisperloomTheme.secondaryInk(scheme))
-                    }
-
-                    Spacer()
-
-                    Button("Reset defaults") {
-                        store.styles = WritingStyleProfile.defaults
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(WhisperloomTheme.secondaryInk(scheme))
+        WorkspacePageContainer(spacing: 20) {
+            WorkspacePageHeader(
+                "Styles",
+                subtitle: "Context-aware formatting per app. Whisperloom switches tone, punctuation, and code-symbol harvesting automatically."
+            ) {
+                Button("Reset Defaults") {
+                    store.styles = WritingStyleProfile.defaults
                 }
-
-                ForEach($store.styles) { $profile in
-                    styleCard($profile)
-                }
+                .controlSize(.small)
             }
-            .padding(.horizontal, 40)
-            .padding(.top, 42)
-            .padding(.bottom, 36)
-            .frame(maxWidth: 760, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .center)
+
+            ForEach($store.styles) { $profile in
+                styleCard($profile)
+            }
         }
     }
 
     private func styleCard(_ profile: Binding<WritingStyleProfile>) -> some View {
-        WhisperloomSurface(padding: 18, cornerRadius: 16) {
+        let val = profile.wrappedValue
+        let sample = sampleTransformation(for: val.tone)
+
+        return WhisperloomSurface(padding: 20, cornerRadius: 15, theme: theme) {
             VStack(alignment: .leading, spacing: 14) {
-                HStack {
+                HStack(alignment: .center, spacing: 12) {
+                    SettingSymbolBadge(iconForTone(val.tone))
+
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(profile.wrappedValue.name)
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .foregroundStyle(WhisperloomTheme.primaryInk(scheme))
-                        Text(profile.wrappedValue.subtitle)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(WhisperloomTheme.secondaryInk(scheme))
+                        Text(val.name)
+                            .font(.system(size: 15, weight: .semibold))
+                        Text(val.subtitle)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
                     }
 
                     Spacer()
 
-                    Menu("Assign App") {
+                    Menu {
                         ForEach(runningApps(), id: \.bundleID) { app in
                             Button(app.name) {
-                                assignApp(bundleID: app.bundleID, to: profile.wrappedValue.id)
+                                assignApp(bundleID: app.bundleID, to: val.id)
                             }
                         }
+                    } label: {
+                        Label("Assign App", systemImage: "plus")
                     }
                     .controlSize(.small)
                     .fixedSize()
                 }
 
-                TextField("Formatting guidance...", text: profile.instructions, axis: .vertical)
-                    .lineLimit(2...4)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13))
-                    .foregroundStyle(WhisperloomTheme.primaryInk(scheme))
-                    .padding(11)
-                    .background(WhisperloomTheme.recessed(scheme), in: .rect(cornerRadius: 10))
+                // Live Spoken -> Written Transformation Preview
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Spoken")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.tertiary)
+                        Text(sample.spoken)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-                HStack(spacing: 20) {
-                    Toggle("Harvest code symbols", isOn: profile.preserveTechnicalIdentifiers)
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .padding(.top, 16)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Inserted")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                        Text(sample.inserted)
+                            .font(val.tone == .codeAndTerminal ? .system(size: 12, design: .monospaced) : .system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(12)
+                .background(WhisperloomTheme.recessed(scheme, theme: theme), in: .rect(cornerRadius: 10, style: .continuous))
+
+                TextField("Custom formatting instructions...", text: profile.instructions, axis: .vertical)
+                    .lineLimit(1...3)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 8)
+                    .background(WhisperloomTheme.recessed(scheme, theme: theme).opacity(0.65), in: .rect(cornerRadius: 9, style: .continuous))
+
+                HStack(spacing: 18) {
+                    Toggle("Harvest editor symbols", isOn: profile.preserveTechnicalIdentifiers)
                         .toggleStyle(.checkbox)
                         .font(.system(size: 12))
-                    Toggle("Clean self-corrections", isOn: profile.removeFillersAndSelfCorrections)
+                    Toggle("Resolve self-repairs", isOn: profile.removeFillersAndSelfCorrections)
                         .toggleStyle(.checkbox)
                         .font(.system(size: 12))
-                    Toggle("Format lists", isOn: profile.formatSpokenLists)
+                    Toggle("Structure spoken lists", isOn: profile.formatSpokenLists)
                         .toggleStyle(.checkbox)
                         .font(.system(size: 12))
                 }
-                .foregroundStyle(WhisperloomTheme.secondaryInk(scheme))
+                .foregroundStyle(.secondary)
 
-                if !profile.wrappedValue.matchedBundleIDs.isEmpty {
+                if !val.matchedBundleIDs.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(profile.wrappedValue.matchedBundleIDs, id: \.self) { id in
-                                HStack(spacing: 5) {
-                                    Text(id.split(separator: ".").last.map(String.init) ?? id)
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(WhisperloomTheme.secondaryInk(scheme))
+                        HStack(spacing: 7) {
+                            ForEach(val.matchedBundleIDs, id: \.self) { id in
+                                HStack(spacing: 6) {
+                                    AppIconBadge(bundleID: id, fallbackSymbol: "app", size: 15)
+                                    Text(displayName(forBundleID: id))
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(.primary)
                                     Button {
                                         profile.wrappedValue.matchedBundleIDs.removeAll { $0 == id }
                                     } label: {
                                         Image(systemName: "xmark")
-                                            .font(.system(size: 8.5, weight: .semibold))
-                                            .foregroundStyle(WhisperloomTheme.tertiaryInk(scheme))
+                                            .font(.system(size: 8.5, weight: .bold))
+                                            .foregroundStyle(.tertiary)
                                     }
                                     .buttonStyle(.plain)
                                 }
                                 .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .background(WhisperloomTheme.recessed(scheme), in: .capsule)
+                                .padding(.vertical, 4.5)
+                                .background(WhisperloomTheme.recessed(scheme, theme: theme), in: .capsule)
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    private func iconForTone(_ tone: StyleTone) -> String {
+        switch tone {
+        case .codeAndTerminal: "chevron.left.forwardslash.chevron.right"
+        case .personalChat: "bubble.left.and.bubble.right"
+        case .workEmail: "envelope"
+        case .cleanNotes: "doc.text"
+        }
+    }
+
+    private func sampleTransformation(for tone: StyleTone) -> (spoken: String, inserted: String) {
+        switch tone {
+        case .codeAndTerminal:
+            (
+                "\"update bark spectrum analyzer and push to github dot com\"",
+                "Update BarkSpectrumAnalyzer and push to github.com."
+            )
+        case .personalChat:
+            (
+                "\"hey um shipping at 4 sorry no at 5 today\"",
+                "Hey, shipping at 5 today"
+            )
+        case .workEmail:
+            (
+                "\"send report to dev at whisperloom dot app latency dropped eighty five percent\"",
+                "Send report to dev@whisperloom.app. Latency dropped 85%."
+            )
+        case .cleanNotes:
+            (
+                "\"two lakh downloads new line scratch that three lakh downloads\"",
+                "3,00,000 downloads"
+            )
+        }
+    }
+
+    private func displayName(forBundleID bundleID: String) -> String {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+        }
+        return bundleID.split(separator: ".").last.map(String.init) ?? bundleID
     }
 
     private func assignApp(bundleID: String, to profileID: UUID) {

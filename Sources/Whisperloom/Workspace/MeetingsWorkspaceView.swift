@@ -78,8 +78,8 @@ struct MeetingsWorkspaceView: View {
         .onAppear {
             coordinator.calendarService.refreshAuthorizationState()
         }
-        .padding(.horizontal, 40)
-        .padding(.top, 36)
+        .padding(.horizontal, WhisperloomTheme.pageHorizontalPadding)
+        .padding(.top, WhisperloomTheme.pageTopPadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -288,9 +288,11 @@ struct MeetingsWorkspaceView: View {
                 }
             }
         }
-        .padding(.horizontal, 40)
-        .padding(.top, 42)
+        .padding(.horizontal, WhisperloomTheme.pageHorizontalPadding)
+        .padding(.top, WhisperloomTheme.pageTopPadding)
         .padding(.bottom, 28)
+        .frame(maxWidth: WhisperloomTheme.pageMaxWidth, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .center)
     }
 
     private func meetingDetail(_ meeting: MeetingRecord) -> some View {
